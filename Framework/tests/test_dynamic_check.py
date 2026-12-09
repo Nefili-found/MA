@@ -524,4 +524,22 @@ assert _crash_mark("runtime error: something") == "runtime error:"
 assert _crash_mark("no marker") == "crash"
 print("[38) crash mark prefers concrete type; runtime error: fallback only")
 
+# 39) 跨行签名前缀保留：static/void 单独占一行时，提取结果不得丢掉返回类型/修饰符
+#     （否则退化为 implicit-int）；未声明宏/标识符归入 missing_type 并抽出名字。
+CROSS_LINE_PREFIX = (
+    "static void\n"
+    "fillpattern (int type, unsigned char *r, size_t size)\n"
+    "{\n    r[0] = type & 0xff;\n}\n"
+)
+body_prefix = _extract_function(CROSS_LINE_PREFIX, "fillpattern")
+assert body_prefix is not None
+assert body_prefix.lstrip().startswith("static void"), body_prefix
+m_p = _FUNC_RE.search(body_prefix)
+assert m_p is not None and m_p.group("ret") == "void"
+cc_u = _classify_compile_error(
+    "h.c:42:32: error: ‘SECTOR_SIZE’ undeclared (first use in this function)\n"
+)
+assert cc_u["kind"] == "missing_type" and "SECTOR_SIZE" in cc_u["missing"]
+print("[39) cross-line prefix retained; undeclared macro classified as missing_type")
+
 print("SMOKE OK")

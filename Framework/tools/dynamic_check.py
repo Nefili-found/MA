@@ -427,14 +427,16 @@ _QUOTED = r"['" + _LQ + r"]([^'" + _LQ + _RQ + r"]+)['" + _RQ + r"]"
 _UNDEF_REF_RE = re.compile(r"undefined reference to\s+" + _QUOTED)
 _IMPLICIT_DECL_RE = re.compile(r"implicit declaration of function\s+" + _QUOTED)
 _UNKNOWN_TYPE_RE = re.compile(r"unknown type name\s+" + _QUOTED)
+#: 未声明标识符（外部宏 / 类型别名 / 变量）：GCC 文案 ``‘X’ undeclared``。
+_UNDECLARED_RE = re.compile(r"[‘'\"]([^‘'\" ]+)[’'\"](?:\s+undeclared)")
 
 
 def _classify_compile_error(stderr: str) -> Dict[str, Any]:
     """把编译器 stderr 归类为外部符号 / 外部函数 / 缺失类型 / 重定义 / 其他。
 
-    一条 stderr 可能混合多种失败（缺类型 + 缺外部函数），缺失符号合并去重；
-    类别按 ``external_symbol → missing_type → external_function → redefinition``
-    优先级取首个命中。
+    一条 stderr 可能混合多种失败（缺类型 + 缺外部函数 + 未声明宏），缺失符号
+    合并去重；类别按 ``external_symbol → missing_type → external_function →
+    undeclared → redefinition`` 优先级取首个命中。
 
     :return: ``{"kind": 类别, "missing": [抽到的符号或类型名]}``；无特征命中时
         类别为 ``"syntax_or_other"``。
@@ -442,6 +444,7 @@ def _classify_compile_error(stderr: str) -> Dict[str, Any]:
     undefined = _UNDEF_REF_RE.findall(stderr)
     implicit = _IMPLICIT_DECL_RE.findall(stderr)
     unknown = _UNKNOWN_TYPE_RE.findall(stderr)
+    undeclared = _UNDECLARED_RE.findall(stderr)
 
     if undefined:
         kind = "external_symbol"
@@ -449,6 +452,8 @@ def _classify_compile_error(stderr: str) -> Dict[str, Any]:
         kind = "missing_type"
     elif implicit:
         kind = "external_function"
+    elif undeclared:
+        kind = "missing_type"
     elif "redefinition of" in stderr or "previous definition" in stderr:
         kind = "redefinition"
     else:
@@ -456,7 +461,8 @@ def _classify_compile_error(stderr: str) -> Dict[str, Any]:
 
     # 去重保序
     seen: set = set()
-    uniq = [x for x in (undefined + implicit + unknown) if not (x in seen or seen.add(x))]
+    uniq = [x for x in (undefined + implicit + unknown + undeclared)
+            if not (x in seen or seen.add(x))]
     return {"kind": kind, "missing": uniq}
 
 
@@ -720,6 +726,33 @@ def _match_brace(code: str, brace_start: int) -> int:
     return -1
 
 
+def _sig_prefix_start(code: str, idx: int) -> int:
+    """从函数名位置向上回退连续的签名前缀行。
+
+    跨行签名常见形态为 ``static void`` / ``Packet *`` / 属性宏单独占一行，
+    紧接函数名行。回退纳入空行、注释行、纯类型/修饰符行；遇到含大括号、
+    分号或括号的语句行即停止（避免把上一函数体混入），最多回退 3 行。
+
+    :return: 签名前缀起始处之前的换行索引（``code[start+1:]`` 从该行开头）。
+    """
+    line_start = code.rfind("\n", 0, idx)
+    cur = line_start
+    steps = 0
+    while cur >= 0 and steps < 3:
+        prev = code.rfind("\n", 0, cur)
+        line = code[prev + 1:cur].strip()
+        if not line or line.startswith(("//", "/*", "*")):
+            cur = prev
+            steps += 1
+            continue
+        if any(ch in line for ch in "{};()"):
+            break
+        line_start = prev
+        cur = prev
+        steps += 1
+    return line_start
+
+
 def _extract_function(code: str, func_name: str) -> Optional[str]:
     """从源码里粗提取被测函数文本（括号配平截取）。
 
@@ -730,7 +763,7 @@ def _extract_function(code: str, func_name: str) -> Optional[str]:
     idx = code.find(func_name)
     if idx < 0:
         return None
-    start = code.rfind("\n", 0, idx)
+    start = _sig_prefix_start(code, idx)
     m = _FUNC_RE.search(code, start)
     if not m:
         paren = code.find("(", idx)
@@ -752,8 +785,7 @@ def _extract_function(code: str, func_name: str) -> Optional[str]:
         end = _match_brace(code, brace)
         if end < 0:
             return None
-        sig_start = code.rfind("\n", 0, idx)
-        return code[sig_start + 1:end + 1]
+        return code[start + 1:end + 1]
     brace_start = code.find("{", m.end() - 1)
     if brace_start < 0:
         return None
