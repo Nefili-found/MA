@@ -72,6 +72,24 @@ D 层现有两条验证路径：
 - 未标定符号 / 污点证据的置信度档位；
 - 未做引擎结果与现有 `verify_taint` / `dynamic_check` 证据的冲突合并规则。
 
+### 6.1 建议置信度档位与合并口径（待拍板后落地为常量）
+
+**档位建议**（对齐现有证据体系：动态崩溃 0.92 / 运行时·路径可达 0.90 / 注入静态 0.88 / 启发式 blocker 封顶 0.55 / τ=0.8）：
+
+| 第三路结果 | 建议置信度 | 口径说明 |
+|---|---|---|
+| `reachable`（约束求解确认源到汇存在可行路径） | **0.85** | 有求解支撑，高于启发式；但未观察到运行时崩溃、环境建模不完整，不作硬证据，低于静态路径可达 0.90 与动态崩溃 0.92 |
+| `unreachable`（证不可达） | **封顶 0.70** | 建模缺失会漏路径，只能作弱化 blocker 提示；**永不据此 reject** |
+| `unknown` / 超时 / 路径爆炸 / `unavailable` | 0.0 | 不参与合并，不产结论 |
+
+**合并规则建议**（对齐 `signals.combine` 现有判定表）：
+
+1. 第三路定位为**补强证据**，并入 `tool_sig`，不单独成一条裁决路；**不具备单方 overturn 资格**——无论置信度多少，都不能单方 reject 推翻有罪结论，也不单方把 `uncertain` 翻成 `accept`；
+2. **同向累加**：第三路 `reachable` 与现有有罪证据同向 → 置信度取 `max`（不叠加、不相乘），证据并入 `evidence`；
+3. **冲突**（第三路 `reachable`，现有证据判 `reject` / 不可达）：不采信第三路推翻；标 `conflict`，降级 `uncertain` / `unknown`，双方证据保留，交人工或后续轮次；
+4. 第三路 `unreachable`：永不 `reject`，仅在 `evidence` 留弱化提示；
+5. 有罪方向置信度排序：动态崩溃 0.92 > 运行时 / 路径可达 0.90 > 注入静态 0.88 ≈ 符号可达 0.85 > 启发式 blocker 0.55。
+
 ## 7. 环境决策记录（本轮评估）
 
 - **当前阶段不默认启用真实引擎**：候选 angr 为 Python 重依赖（z3 / archinfo / pyvex / unicorn 等），加载慢，复杂二进制路径爆炸明显。本交付链路以静态启发式 + 动态执行为主，符号 / 污点保持接口预留，工厂返回 `unavailable`。
@@ -83,6 +101,6 @@ D 层现有两条验证路径：
   - 符号链路验证通过：`angr.claripy` 可建 `BVS/BVV`，独立 `claripy.Solver` 加约束 `x>100` 判 `satisfiable()==True`、最小解 101；`y>5 且 y<3` 判 `satisfiable()==False`（不可满足）；`angr.Project` 加载静态 ELF（`/bin/true`，`auto_load_libs=False`）成功取到 `entry`，`entry_state` / `SimulationManager` 探索跑通；
   - **依赖注意**：angr 10.x 不再依赖独立 `claripy` 包，符号变量经 `angr.claripy` 访问；切勿补装独立 `claripy`——误装 `claripy 9.3.7` 会强制把 `z3-solver` 降到 4.13.0，而 angr 10.0.8 要求 `z3-solver==5.4.1.0`，运行时找不到 `libz3.so.5.4` 触发 ImportError；已按 angr 正式依赖整套对齐卸载并重装；
   - **angr 10 API 坑（实测）**：无 `Architecture` 类；`Solver.eval(expr, n)` 返回 list；无 `is_unsat` 方法，不可达 / 不可满足判定统一用 `satisfiable()==False`；
-  - **主链路隔离实测（2026-12-09）**：主编排 `.venv` 为 Python 3.14.4，`import angr` 直接 `ModuleNotFoundError`；`.venv-py312/bin/python` 解释器路径稳定，可被子进程定位调用。后端落地三选一：① 主链路整体迁到 3.12 venv；② angr 后端走子进程隔离，由 3.12 venv 解释器运行、主链路 JSON 通信；③ 暂留接口，仅在 3.12 环境显式启用。**当前建议路径 ②（子进程隔离）**：主链路保持 3.14 编排不动，angr 后端在主进程懒加载探测 3.12 解释器，缺解释器 / 缺 angr 即降级 `unavailable`，不阻断 A/B/C 主流程。
+  - **落地方式（已确认：路径 ② 子进程隔离）**：主链路保持 3.14 编排不动；angr 后端在主进程懒加载探测 `.venv-py312/bin/python` 解释器，分析需求（func_src / params / sinks）经临时文件或命令行传给 3.12 解释器拉起的独立 runner 子进程，结果以 JSON 回传主进程；缺解释器 / 缺 angr / 子进程超时即降级 `unavailable`，不阻断 A/B/C 主流程。主进程不 import angr，3.14 与 3.12 依赖完全隔离。
 - **后续接入环境**：建议在 WSL2 / Docker Linux 口径安装引擎，隔离于主链路；必须设定路径步数、求解超时与内存上限，后端不可用即降级 `unavailable`，不阻断 A/B/C 编排。
 - **接入顺序**：实现后端类 → `register_backend` 注册 → 工厂取用 → 作为第三路信号并入 `combine` → 单独标定置信度档位 → 与现有 `verify_taint` / `dynamic_check` 证据做冲突合并。
