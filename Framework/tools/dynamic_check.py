@@ -124,12 +124,33 @@ def _win_mount(path: str) -> str:
     return os.path.abspath(path).replace("\\", "/")
 
 _CWE_RE = re.compile(r"(?:CWE[-_ ]?)?(\d{1,5})", re.IGNORECASE)
-# 函数定义签名：  rettype funcname ( params )  {
+#: 修饰符前缀序列（C/C++ 均可能出现；重复出现不限制次数）
+_FUNC_PREFIX = (
+    r"(?:static\s+|extern\s+|inline\s+|const\s+|volatile\s+|auto\s+|"
+    r"public\s+|private\s+|protected\s+|virtual\s+|unsigned\s+|signed\s+)*"
+)
+#: 返回类型：常见内建 / `_t` 后缀 / 大写别名 / C++ 限定名，可带指针 `*` 或引用 `&`。
+_FUNC_RET = (
+    r"(?:std::|std\s+)?"
+    r"(?:void|int|long|short|char|float|double|size_t|ssize_t|ptrdiff_t|wchar_t|"
+    r"u?int(?:8|16|32|64)_t|u?intmax_t|\w+_t|\w+)"
+    r"(?:\s*[*&])?"
+)
+#: 函数名：普通标识符或 C++ 限定名 `Class::method`。
+_FUNC_NAME = r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*"
+# 函数定义签名：  [修饰] rettype [*] funcname ( params ) { ；ret 与函数名允许跨行，
+# 参数列表允许跨行（字符类默认匹配换行）。
 _FUNC_RE = re.compile(
-    r"(?P<prefix>(?:static\s+|extern\s+|inline\s+)*)"
-    r"(?P<ret>(?:const\s+)?(?:void|int|long|short|char|float|double|size_t|unsigned\s+\w+|"
-    r"\w+(?:\s*\*)+|\w+))\s*"
-    r"(?P<name>[A-Za-z_]\w*)\s*\((?P<params>[^;{}()]*)\)\s*\{",
+    r"(?P<prefix>" + _FUNC_PREFIX + r")"
+    r"(?P<ret>" + _FUNC_RET + r")\s+"
+    r"(?P<name>" + _FUNC_NAME + r")\s*"
+    r"\((?P<params>[^;{}()]*)\)\s*\{",
+    re.MULTILINE,
+)
+#: 宽松签名（兜底）：在函数片段内仅取函数名与括号参数，容忍属性宏 / 非常规返回类型。
+_FUNC_LOOSE_RE = re.compile(
+    r"(?P<name>" + _FUNC_NAME + r")\s*\((?P<params>[^;{}()]*)\)\s*\{",
+    re.MULTILINE,
 )
 # ASan / 崩溃标志
 _CRASH_MARKS = (
@@ -180,6 +201,20 @@ def _is_crash(rc: int, blob: str, sanitizer_on: bool) -> bool:
     return sanitizer_on and rc != 0
 
 
+#: 泛化崩溃前缀：只表示走了 Sanitizer，不含具体类别，选取标记时不作为首选。
+_GENERIC_MARKS = frozenset({"runtime error:", "ERROR: AddressSanitizer"})
+
+
+def _crash_mark(blob: str) -> str:
+    """选取最具体的崩溃类型标记；泛化前缀仅作兜底，避免盖过具体类别。"""
+    specific = [mk for mk in _CRASH_MARKS if mk not in _GENERIC_MARKS and mk in blob]
+    if specific:
+        return specific[0]
+    if "ERROR: AddressSanitizer" in blob:
+        return "AddressSanitizer"
+    return "runtime error:" if "runtime error:" in blob else "crash"
+
+
 # ---------------------------------------------------------------------------
 # 崩溃归属：把崩溃栈帧映射回目标函数 / 危险 sink / harness 包装层 / 非法输入
 # ---------------------------------------------------------------------------
@@ -206,6 +241,14 @@ _INPUT_INVALID_MARKS = (
 _FRAME_HEAD_RE = re.compile(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+(?P<fn>\S+)")
 _LOC_RE = re.compile(r"(?P<file>\S+?):(?P<line>\d+)(?::\d+)?")
 _CRASH_CLASS_RE = re.compile(r"(?:AddressSanitizer|UndefinedBehaviorSanitizer):\s*(?P<cls>[\w-]+)")
+#: UBSan runtime 错误标记：这类报告通常只打印 ``file:line:col: runtime error: <cls>``，
+#: 不带 ASan 式 ``#0 in`` 栈帧，需要按源位置兜底归属到被测函数。
+_UBSAN_RUNTIME_MARKS = (
+    "runtime error:", "division by zero", "null pointer", "use of null pointer",
+    "signed integer overflow", "unsigned integer overflow", "shift",
+    "alignment", "enum value", "bool value", "implicit conversion",
+)
+_UBSAN_CLASS_RE = re.compile(r"runtime error:\s*(?P<cls>.+?)\s*$", re.MULTILINE)
 
 #: 崩溃达到目标、可作为有罪证据的归属类别；harness / unknown 未达目标，拒绝提权。
 _ATTRIBUTIONS_ACCEPTABLE = frozenset({"target", "target_sink", "input_invalid"})
@@ -241,7 +284,11 @@ def _attribute_crash(blob: str, func_name: str) -> Dict[str, Any]:
     """
     frames = _parse_frames(blob)
     cls_m = _CRASH_CLASS_RE.search(blob)
-    crash_class = cls_m.group("cls") if cls_m else "crash"
+    if cls_m:
+        crash_class = cls_m.group("cls")
+    else:
+        ubsan_m = _UBSAN_CLASS_RE.search(blob)
+        crash_class = ubsan_m.group("cls") if ubsan_m else "crash"
 
     target_frame = next((f for f in frames if f["function"] == func_name), None)
     sink_frame = next((f for f in frames if f["function"] in _SINK_FUNCS), None)
@@ -252,6 +299,15 @@ def _attribute_crash(blob: str, func_name: str) -> Dict[str, Any]:
         attribution = "target_sink" if sink_frame is not None else "target"
     elif frames:
         attribution = "harness"
+    elif any(mark in blob for mark in _UBSAN_RUNTIME_MARKS):
+        # UBSan 报告无栈帧：harness 编译单元内被测函数是主体，按源位置归到目标函数。
+        loc = _LOC_RE.search(blob)
+        target_frame = {
+            "function": func_name,
+            "file": loc.group("file").strip("()") if loc else "",
+            "line": int(loc.group("line")) if loc else None,
+        }
+        attribution = "target"
     else:
         attribution = "unknown"
 
@@ -363,6 +419,47 @@ def _split_params(params: str) -> List[str]:
     return [p.strip() for p in params.split(",") if p.strip()]
 
 
+#: 编译失败 stderr 特征 → 失败类别；用于证据归档与复盘（区分外部依赖缺失与
+#: harness 内部语法问题），不改变「编译失败即 uncertain、绝不 reject」的口径。
+#: GCC 15 用弯引号 ‘ ’ 包裹符号名，正则需同时兼容 ASCII 引号。
+_LQ, _RQ = "\u2018", "\u2019"
+_QUOTED = r"['" + _LQ + r"]([^'" + _LQ + _RQ + r"]+)['" + _RQ + r"]"
+_UNDEF_REF_RE = re.compile(r"undefined reference to\s+" + _QUOTED)
+_IMPLICIT_DECL_RE = re.compile(r"implicit declaration of function\s+" + _QUOTED)
+_UNKNOWN_TYPE_RE = re.compile(r"unknown type name\s+" + _QUOTED)
+
+
+def _classify_compile_error(stderr: str) -> Dict[str, Any]:
+    """把编译器 stderr 归类为外部符号 / 外部函数 / 缺失类型 / 重定义 / 其他。
+
+    一条 stderr 可能混合多种失败（缺类型 + 缺外部函数），缺失符号合并去重；
+    类别按 ``external_symbol → missing_type → external_function → redefinition``
+    优先级取首个命中。
+
+    :return: ``{"kind": 类别, "missing": [抽到的符号或类型名]}``；无特征命中时
+        类别为 ``"syntax_or_other"``。
+    """
+    undefined = _UNDEF_REF_RE.findall(stderr)
+    implicit = _IMPLICIT_DECL_RE.findall(stderr)
+    unknown = _UNKNOWN_TYPE_RE.findall(stderr)
+
+    if undefined:
+        kind = "external_symbol"
+    elif unknown:
+        kind = "missing_type"
+    elif implicit:
+        kind = "external_function"
+    elif "redefinition of" in stderr or "previous definition" in stderr:
+        kind = "redefinition"
+    else:
+        kind = "syntax_or_other"
+
+    # 去重保序
+    seen: set = set()
+    uniq = [x for x in (undefined + implicit + unknown) if not (x in seen or seen.add(x))]
+    return {"kind": kind, "missing": uniq}
+
+
 #: 缓冲区 / 字符串类参数名关键词（用于把指针参数识别为可传串的 buffer）
 _BUF_NAME_RE = re.compile(
     r"buf|buffer|str|string|name|msg|data|dst|src|dest|path|cmd|sql|payload|ptr",
@@ -418,6 +515,28 @@ def _param_role(p: str) -> str:
     return "other"
 
 
+#: 从参数声明拆出「基类型 + 星号」，用于 malloc 缓冲按参数类型强转，避免把
+#: ``char*`` 传给 ``int*`` / ``struct X*`` 触发 GCC 不兼容指针类型 error。
+_PARAM_PTR_RE = re.compile(
+    r"(?P<base>.*?)(?P<stars>\*+)\s*(?P<name>[A-Za-z_]\w*)?$"
+)
+
+
+def _param_ptr_type(p: str) -> str:
+    """返回指针参数的强转类型（如 ``int*``、``struct buf*``、``char**``）；非指针兜底 ``void*``。"""
+    decl = p.replace("const", " ").replace("volatile", " ").strip()
+    if "*" not in decl:
+        return "void*"
+    m = _PARAM_PTR_RE.match(decl)
+    if not m:
+        return "void*"
+    base = m.group("base").strip()
+    stars = m.group("stars")
+    if not base:
+        return "void*"
+    return f"{base}{stars}"
+
+
 def _gen_calls(func_name: str, params: List[str]) -> List[str]:
     """为被测函数生成类型感知变异的调用语句列表。
 
@@ -428,21 +547,32 @@ def _gen_calls(func_name: str, params: List[str]) -> List[str]:
     3. **串字面量**：空串 / 单字符 / 超长串 / 格式串直传 buffer；
     4. **兜底**：无指针参数时只喂整数 / 0。
     """
-    roles = [_param_role(p) for p in params]
+    parsed = [(_param_role(p), _param_ptr_type(p)) for p in params]
+    roles = [r for r, _ in parsed]
     has_buffer = any(r == "buffer" for r in roles)
     has_length = any(r == "length" for r in roles)
     calls: List[str] = []
 
+    def _malloc(ptr_type: str, size: str) -> str:
+        return f"({ptr_type})malloc({size})"
+
     def args_for(malloc_size: str, str_literal: Optional[str], int_val: str,
                  null_ptr: bool = False) -> List[str]:
         args: List[str] = []
-        for r in roles:
-            if r == "buffer":
-                args.append("NULL" if null_ptr else (str_literal if str_literal is not None
-                            else f"(char*)malloc({malloc_size})"))
-            elif r == "ptr":
-                args.append("NULL" if null_ptr else f"(char*)malloc({malloc_size})")
-            elif r in ("length", "int"):
+        for role, ptr_type in parsed:
+            if role == "buffer":
+                # 串字面量只对 char* 兼容；其他基类型（int* / struct*）用 malloc 缓冲，
+                # 避免字面量类型不匹配被 GCC 判为 error。
+                char_buf = ptr_type in ("char*", "const char*")
+                if null_ptr:
+                    args.append("NULL")
+                elif str_literal is not None and char_buf:
+                    args.append(str_literal)
+                else:
+                    args.append(_malloc(ptr_type, malloc_size))
+            elif role == "ptr":
+                args.append("NULL" if null_ptr else _malloc(ptr_type, malloc_size))
+            elif role in ("length", "int"):
                 args.append(int_val)
             else:
                 args.append("0")
@@ -577,18 +707,8 @@ def _default_llm() -> Optional[Any]:
         return None
 
 
-def _extract_function(code: str, func_name: str) -> Optional[str]:
-    """从源码里粗提取被测函数文本（括号配平截取）。"""
-    idx = code.find(func_name)
-    if idx < 0:
-        return None
-    start = code.rfind("\n", 0, idx)
-    m = _FUNC_RE.search(code, start)
-    if not m:
-        return None
-    brace_start = code.find("{", m.end() - 1)
-    if brace_start < 0:
-        return None
+def _match_brace(code: str, brace_start: int) -> int:
+    """从 ``{`` 起做大括号配平，返回闭合 ``}`` 的索引；未闭合返回 -1。"""
     depth = 0
     for i in range(brace_start, len(code)):
         if code[i] == "{":
@@ -596,8 +716,49 @@ def _extract_function(code: str, func_name: str) -> Optional[str]:
         elif code[i] == "}":
             depth -= 1
             if depth == 0:
-                return code[m.start(): i + 1]
-    return None
+                return i
+    return -1
+
+
+def _extract_function(code: str, func_name: str) -> Optional[str]:
+    """从源码里粗提取被测函数文本（括号配平截取）。
+
+    主签名正则未命中时（属性宏插在返回类型与函数名之间、非常规返回类型等），
+    退化为按 ``func_name`` 定位 → 括号配平 → 大括号配平截取函数体；签名解析交由
+    :data:`_FUNC_LOOSE_RE` 兜底，不再因签名正则过窄直接丢弃真实切片。
+    """
+    idx = code.find(func_name)
+    if idx < 0:
+        return None
+    start = code.rfind("\n", 0, idx)
+    m = _FUNC_RE.search(code, start)
+    if not m:
+        paren = code.find("(", idx)
+        if paren < 0:
+            return None
+        depth = 0
+        p = paren
+        while p < len(code):
+            if code[p] == "(":
+                depth += 1
+            elif code[p] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            p += 1
+        brace = code.find("{", p)
+        if brace < 0:
+            return None
+        end = _match_brace(code, brace)
+        if end < 0:
+            return None
+        sig_start = code.rfind("\n", 0, idx)
+        return code[sig_start + 1:end + 1]
+    brace_start = code.find("{", m.end() - 1)
+    if brace_start < 0:
+        return None
+    end = _match_brace(code, brace_start)
+    return code[m.start(): end + 1] if end >= 0 else None
 
 
 def _all_functions(code: str) -> Dict[str, str]:
@@ -967,6 +1128,14 @@ def _minimize_call(
     return current, record
 
 
+def _is_void_return(func_src: str) -> bool:
+    """被测函数返回类型是否为 ``void``；宽松正则解析不到时按非 void 保守处理。"""
+    m = _FUNC_RE.search(func_src)
+    if not m:
+        return False
+    return m.group("ret").strip() == "void"
+
+
 def _harness(
     type_defs: List[str],
     dep_srcs: List[str],
@@ -1012,8 +1181,17 @@ def _harness(
         parts.append("")
     parts.append(func_src)
     parts.append("")
+    void_return = _is_void_return(func_src)
     for i, call in enumerate(calls):
-        parts.append(f"static void seed_{i}(void) {{ {call} }}")
+        if void_return:
+            parts.append(f"static void seed_{i}(void) {{ {call} }}")
+        else:
+            # 消费返回值：避免 -O1 把「返回值被丢弃」的纯读型函数体内存访问优化消除，
+            # 导致 NULL 解引用 / 越界读无法被 Sanitizer 抓到。
+            expr = call.rstrip().rstrip(";")
+            parts.append(
+                f"static void seed_{i}(void) {{ volatile long _dyn_sink = (long)({expr}); }}"
+            )
     parts.append("")
     parts.append("int main(int argc, char **argv) {")
     parts.append("    _apply_limits();")
@@ -1114,7 +1292,7 @@ def dynamic_check(
         return _skip(f"未能从源码提取函数 {func_name}", finding_id,
                      outcome=OUTCOME_WEAK_INPUT)
 
-    m = _FUNC_RE.search(func_src)
+    m = _FUNC_RE.search(func_src) or _FUNC_LOOSE_RE.search(func_src)
     if not m:
         return _skip(f"未能解析 {func_name} 的签名", finding_id,
                      outcome=OUTCOME_WEAK_INPUT)
@@ -1222,11 +1400,17 @@ def dynamic_check(
 
         rc, stderr = _compile()
         if rc != 0:
-            log_event("dynamic_check.compile_failed", finding_id=finding_id)
-            return _skip("harness 编译失败（被测函数可能依赖外部符号）",
-                         finding_id, outcome=OUTCOME_COMPILE_FAILED,
-                         compile_stderr_tail=stderr[-600:],
-                         dependency_functions=dep_names)
+            compile_class = _classify_compile_error(stderr)
+            log_event("dynamic_check.compile_failed", finding_id=finding_id,
+                      kind=compile_class["kind"], missing=compile_class["missing"])
+            return _skip(
+                f"harness 编译失败（{compile_class['kind']}：被测函数可能依赖外部符号/类型）",
+                finding_id, outcome=OUTCOME_COMPILE_FAILED,
+                compile_failure_kind=compile_class["kind"],
+                missing_symbols=compile_class["missing"],
+                compile_stderr_tail=stderr[-600:],
+                dependency_functions=dep_names,
+            )
 
         # 逐种子起独立进程：任一崩溃即定案，并定位到具体种子索引；
         # 单种子超时不计崩溃，继续下一个；总预算耗尽则停止剩余种子。
@@ -1265,7 +1449,7 @@ def dynamic_check(
                           attribution=attr["attribution"],
                           crash_class=attr["crash_class"])
                 continue
-            crash_mark = next((mk for mk in _CRASH_MARKS if mk in blob), "crash")
+            crash_mark = _crash_mark(blob)
             crash_idx, crash_call, crash_blob = i, call, blob
             crash_attr = attr
             break
@@ -1294,8 +1478,7 @@ def dynamic_check(
                               attribution=s_attr["attribution"],
                               crash_class=s_attr["crash_class"])
                     continue
-                crash_mark = next((mk for mk in _CRASH_MARKS if mk in s_blob),
-                                  "crash")
+                crash_mark = _crash_mark(s_blob)
                 crash_idx = len(calls) + j
                 crash_call, crash_blob = s_call, s_blob
                 crash_attr = s_attr

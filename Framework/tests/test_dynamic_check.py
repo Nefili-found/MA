@@ -24,6 +24,7 @@ from tools.dynamic_check import (
     _collect_dep_sources,
     _extract_type_definitions,
     _param_role,
+    _split_params,
     _harness,
     _minimize_call,
     _parse_gcov_lines,
@@ -40,10 +41,15 @@ from tools.dynamic_check import (
     _merge_seeds,
     _llm_seeds,
     _FUNC_RE,
+    _FUNC_LOOSE_RE,
     _NUMERIC_RE,
     _STRING_LITERAL_RE,
     _sanitizer_flags,
     _toolchain,
+    _classify_compile_error,
+    _param_ptr_type,
+    _is_void_return,
+    _crash_mark,
 )
 
 def _exec_available() -> bool:
@@ -449,5 +455,73 @@ assert attr_null["attribution"] == "target", attr_null
 assert attr_null["target_frame"]["line"] == 10
 assert attr_null["attribution"] in _ATTRIBUTIONS_ACCEPTABLE
 print("[32] null-deref attributed to target function")
+
+# 33) 真实签名形态：跨行指针返回 / 别名类型跨行 / 属性宏 / C++ 限定名 / 指针返回，
+#     主正则或宽松兜底都应提取到函数体并解析参数。
+SIGNATURE_CASES = {
+    "Defrag4Reassemble": (
+        "static Packet *\nDefrag4Reassemble(ThreadVars *tv, DefragTracker *tracker, Packet *p)\n{\n    return NULL;\n}", 3),
+    "qla_edif_app_getstats": (
+        "static int32_t\nqla_edif_app_getstats(scsi_qla_host_t *vha, struct bsg_job *bsg_job)\n{\n    return 0;\n}", 2),
+    "ecma_op_function_call_constructor": (
+        "static ecma_value_t JERRY_ATTR_NOINLINE\necma_op_function_call_constructor (vm_frame_ctx_shared_args_t *shared,\n                                   ecma_object_t *scope) {\n  return 0;\n}", 2),
+    "ActivationStateToString": (
+        "std::string CellularNetwork::ActivationStateToString(\n    ActivationState activation_state) {\n  return \"x\";\n}", 1),
+    "parseModule": (
+        "mobile::Module FlatbufferLoader::parseModule(\n    mobile::serialization::Module* module, char* end) {\n  return module;\n}", 2),
+}
+for fname, (code, expect_params) in SIGNATURE_CASES.items():
+    body = _extract_function(code, fname)
+    assert body is not None, f"{fname} 应提取到函数体"
+    m = _FUNC_RE.search(body) or _FUNC_LOOSE_RE.search(body)
+    assert m is not None, f"{fname} 签名应被解析"
+    assert len(_split_params(m.group("params"))) == expect_params, fname
+print("[33) real-signature forms: cross-line/alias/attr-macro/C++ qualified extracted")
+
+# 34) 编译失败分类：外部符号 / 外部函数 / 缺失类型 / 重定义 / 其他；兼容 GCC 弯引号 ‘ ’
+cc = _classify_compile_error("undefined reference to 'memcpy'")
+assert cc["kind"] == "external_symbol" and "memcpy" in cc["missing"]
+cc = _classify_compile_error("implicit declaration of function ‘warn’ [-Wimplicit]")
+assert cc["kind"] == "external_function" and "warn" in cc["missing"]
+cc = _classify_compile_error("unknown type name ‘dwarf_section’")
+assert cc["kind"] == "missing_type" and "dwarf_section" in cc["missing"]
+cc = _classify_compile_error("redefinition of 'x'")
+assert cc["kind"] == "redefinition"
+cc = _classify_compile_error("syntax error near '}'")
+assert cc["kind"] == "syntax_or_other"
+print("[34] compile-failure classified: external symbol/func/missing type/redefinition/other")
+
+# 35) 指针类型解析：malloc 缓冲按参数类型强转，避免 char* 传给 int*/struct* 触发不兼容指针类型 error
+assert _param_ptr_type("int *p") == "int*"
+assert _param_ptr_type("const char *src") == "char*"
+assert _param_ptr_type("struct bsg_job *job") == "struct bsg_job*"
+assert _param_ptr_type("redisReply **r") == "redisReply**"
+assert _param_ptr_type("int n") == "void*"
+print("[35) pointer cast type follows parameter declaration; non-pointer -> void*")
+
+# 36) harness 消费返回值：非 void 函数种子用 volatile 接收，防止 -O1 消除内存访问；void 直接调用
+non_void = "int deref(int *p) { return *p; }"
+void_fn = "void cp(char *d, char *s) { while ((*d++ = *s++)); }"
+assert not _is_void_return(non_void)
+assert _is_void_return(void_fn)
+h_nonvoid = _harness([], [], non_void, ["deref((int*)malloc(1));"])
+h_void = _harness([], [], void_fn, ["cp((char*)malloc(1), (char*)malloc(1));"])
+assert "_dyn_sink" in h_nonvoid and "_dyn_sink" not in h_void
+print("[36) non-void return consumed via volatile sink; void called directly")
+
+# 37) UBSan 无栈帧报告：按源位置归 target（除零 / 空指针等无 #0 in 帧的 runtime error）
+UBSAN_NO_FRAME = "/tmp/h.c:2:3: runtime error: division by zero\n"
+attr_u = _attribute_crash(UBSAN_NO_FRAME, "div0")
+assert attr_u["attribution"] == "target", attr_u
+assert attr_u["target_frame"]["line"] == 2
+assert attr_u["crash_class"] == "division by zero"
+print("[37) UBSan frame-less report attributed to target by source line")
+
+# 38) 崩溃标记优先具体类别，runtime error: 仅兜底
+assert _crash_mark("ERROR: AddressSanitizer: heap-buffer-overflow ...") == "heap-buffer-overflow"
+assert _crash_mark("h.c:2:3: runtime error: division by zero") == "division by zero"
+assert _crash_mark("runtime error: something") == "runtime error:"
+assert _crash_mark("no marker") == "crash"
+print("[38) crash mark prefers concrete type; runtime error: fallback only")
 
 print("SMOKE OK")
