@@ -79,9 +79,10 @@ D 层现有两条验证路径：
   - `pip install angr` 解析失败（ResolutionImpossible）：`cooldict` / `cppheaderparser` / `mulpyplexer` 无适配 3.14 的发行版；
   - 结论：当前主链路 Python 3.14 环境下第三路不具备真实接入条件，**不硬凑残缺栈**。
 - **Python 3.12 环境实测（2026-12-09，WSL Ubuntu / `.venv-py312`）**：
-  - 用 `uv` 拉取独立 CPython 3.12.16 并建独立 venv（不污染系统 Python）；`angr 10.0.8` + `pyvex / cle / archinfo` + `z3-solver 5.4.1.0` 整套安装成功；
-  - 符号链路验证通过：`angr.claripy` 可建 `BVS/BVV`，独立 `Solver` 加约束 `x==1337` 可满足并求值 1337；`angr.Project` 加载静态 ELF、`entry_state`、`SimulationManager` 探索跑通；
-  - **依赖注意**：angr 10.x 不再依赖独立 `claripy` 包，符号变量经 `angr.claripy` 访问；切勿补装独立 `claripy`——它会把 `z3-solver` 降到 4.13.0，导致 angr 找不到 `libz3.so.5.4` 而 ImportError；
-  - **接入约束（待决策）**：主链路 `.venv` 为 Python 3.14，无法在同进程 import angr。后端落地三选一：① 主链路整体迁到 3.12 venv；② angr 后端走子进程隔离，由 3.12 venv 解释器运行、主链路 JSON 通信；③ 暂留接口，仅在 3.12 环境显式启用。
+  - 用 `uv` 拉取独立 CPython 3.12.16 并建独立 venv（不污染系统 Python）；venv 初始不带 pip，先 `python -m ensurepip --upgrade` 引导 pip 再安装。`angr 10.0.8` + `pyvex / cle / archinfo` 10.0.8 整套对齐安装成功，配套 `z3-solver 5.4.1.0`、`capstone 5.0.9`、`lmdb 3.0.0`、`pypcode 4.1.0`、`cxxheaderparser 2.2.0`、`msgspec 0.23.0`、`mulpyplexer 0.9`、`networkx 3.7`、`protobuf 7.36.2`（模块名 `google.protobuf`，非顶层 `protobuf`）、`psutil 7.2.2`、`cachetools 8.0.5`；
+  - 符号链路验证通过：`angr.claripy` 可建 `BVS/BVV`，独立 `claripy.Solver` 加约束 `x>100` 判 `satisfiable()==True`、最小解 101；`y>5 且 y<3` 判 `satisfiable()==False`（不可满足）；`angr.Project` 加载静态 ELF（`/bin/true`，`auto_load_libs=False`）成功取到 `entry`，`entry_state` / `SimulationManager` 探索跑通；
+  - **依赖注意**：angr 10.x 不再依赖独立 `claripy` 包，符号变量经 `angr.claripy` 访问；切勿补装独立 `claripy`——误装 `claripy 9.3.7` 会强制把 `z3-solver` 降到 4.13.0，而 angr 10.0.8 要求 `z3-solver==5.4.1.0`，运行时找不到 `libz3.so.5.4` 触发 ImportError；已按 angr 正式依赖整套对齐卸载并重装；
+  - **angr 10 API 坑（实测）**：无 `Architecture` 类；`Solver.eval(expr, n)` 返回 list；无 `is_unsat` 方法，不可达 / 不可满足判定统一用 `satisfiable()==False`；
+  - **主链路隔离实测（2026-12-09）**：主编排 `.venv` 为 Python 3.14.4，`import angr` 直接 `ModuleNotFoundError`；`.venv-py312/bin/python` 解释器路径稳定，可被子进程定位调用。后端落地三选一：① 主链路整体迁到 3.12 venv；② angr 后端走子进程隔离，由 3.12 venv 解释器运行、主链路 JSON 通信；③ 暂留接口，仅在 3.12 环境显式启用。**当前建议路径 ②（子进程隔离）**：主链路保持 3.14 编排不动，angr 后端在主进程懒加载探测 3.12 解释器，缺解释器 / 缺 angr 即降级 `unavailable`，不阻断 A/B/C 主流程。
 - **后续接入环境**：建议在 WSL2 / Docker Linux 口径安装引擎，隔离于主链路；必须设定路径步数、求解超时与内存上限，后端不可用即降级 `unavailable`，不阻断 A/B/C 编排。
 - **接入顺序**：实现后端类 → `register_backend` 注册 → 工厂取用 → 作为第三路信号并入 `combine` → 单独标定置信度档位 → 与现有 `verify_taint` / `dynamic_check` 证据做冲突合并。

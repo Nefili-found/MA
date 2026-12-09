@@ -310,7 +310,7 @@ START ──┼─> B ─┼─> D ─> END
 
 ## 已知限制
 
-- **符号执行 / 动态污点未接真实引擎**：`analysis_backends` 仅提供抽象接口与注册机制，未注册后端时结果为 `unavailable`，不产出有罪/无罪结论。主链路 Python 3.14 下 angr 整套依赖解析失败；已另建独立 Python 3.12 venv（`.venv-py312`）验证 angr 可装、约束求解与 Project 加载可用（详见 `DESIGN_symbolic_taint.md` §7），后端类与编排接线待后续阶段落地。
+- **符号执行 / 动态污点未接真实引擎**：`analysis_backends` 仅提供抽象接口与注册机制，未注册后端时结果为 `unavailable`，不产出有罪/无罪结论。主链路 Python 3.14 下 angr 整套依赖解析失败，且同进程 `import angr` 直接 `ModuleNotFoundError`；已另建独立 Python 3.12 venv（`.venv-py312`）验证 angr 可装、约束求解与 Project 加载可用（详见 `DESIGN_symbolic_taint.md` §7），后端类与编排接线待后续阶段落地。
 - **工程切片外部依赖阻塞**：评测集多为大工程函数切片，引用外部 struct/typedef/宏/helper；harness 只补同文件函数与本文件类型定义，不为外部符号补桩（避免掩盖真问题）。这类切片在编译阶段降级 `uncertain`，证据留存编译失败类别与缺失符号/类型；仅依赖标准库的自包含函数可正常复现崩溃。函数体大括号未闭合的截断切片同样无法构造可编译 harness，按 `weak_input` 降级。
 - **拦截器覆盖差异**：`strcmp` 比较串无 NUL 终止时的读越界发生在 libc 内部，ASan 不插桩该路径，当前工具链可能漏报；`strlen`、`memcpy` 源端越界可被检出。未覆盖到的路径不判定为安全。
 - **检测端数据集规模**：已提取 200 条 PrimeVul 样例（良性 68 / 漏洞 132，覆盖 CWE-476/369/787/125/190/416/415 等）；修复端评测集 121 条已就绪。
