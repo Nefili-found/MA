@@ -33,6 +33,7 @@ from tools.dynamic_check import (
     _rank_by_coverage,
     _neighbor_mutate,
     _is_crash,
+    _is_memory_cwe,
     _attribute_crash,
     _ATTRIBUTIONS_ACCEPTABLE,
     _parse_llm_seeds,
@@ -417,5 +418,36 @@ print("[27] toolchain discovery, local env, gcov-tool adaptation")
 assert "0" not in dc._MALLOC_SIZES
 assert "object-size" not in " ".join(dc._SANITIZER_FLAGS)
 print("[28] UBSan object-size disabled; malloc(0) seed removed")
+
+# 29) CWE 覆盖：476 空指针解引用 / 369 除零纳入 fuzz；401 泄漏 / 457 未初始化不纳入
+for cwe in ("476", "369"):
+    assert _is_memory_cwe({"cwe": cwe}), f"{cwe} 应纳入动态验证"
+for cwe in ("401", "457"):
+    assert not _is_memory_cwe({"cwe": cwe}), f"{cwe} 不应纳入动态验证"
+print("[29] CWE scope: 476/369 in; 401/457 out")
+
+# 30) NULL 指针种子：指针参数组合含 NULL，且与 malloc / 串字面量组合不重复
+calls_null = _gen_calls("use_buf", ["char *buf", "int n"])
+assert any("NULL" in c for c in calls_null), "应生成指针位传 NULL 的组合"
+assert len(calls_null) == len(set(calls_null)), "种子组合不应重复"
+print("[30] NULL-pointer seed present; combinations deduped")
+
+# 31) 新崩溃标记：SIGFPE 文案 / 除零 UBSan / 空指针解引用，退化环境仅凭标记判崩
+assert _is_crash(0, "Floating point exception (core dumped)", False)
+assert _is_crash(0, "runtime error: division by zero", False)
+assert _is_crash(0, "null pointer dereference", False)
+print("[31] SIGFPE / divide-by-zero / null-deref crash marks recognized")
+
+# 32) 476 null-deref 归属：栈帧在目标函数 → target，不是非法输入
+ASAN_NULL = """\
+==1==ERROR: AddressSanitizer: SEGV on unknown address 0x0 (pc 0x0)
+    #0 0x55cc in use_buf /tmp/ws/harness.c:10:5
+    #1 0x55dd in seed_0 /tmp/ws/harness.c:14:3
+"""
+attr_null = _attribute_crash(ASAN_NULL, "use_buf")
+assert attr_null["attribution"] == "target", attr_null
+assert attr_null["target_frame"]["line"] == 10
+assert attr_null["attribution"] in _ATTRIBUTIONS_ACCEPTABLE
+print("[32] null-deref attributed to target function")
 
 print("SMOKE OK")

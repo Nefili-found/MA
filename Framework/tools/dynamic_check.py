@@ -59,6 +59,8 @@ CONF_DYNAMIC_CRASH = 0.92
 
 #: 只对这类 CWE 做动态验证：运行时真崩的内存类缺陷。
 #: 注入 / 命令执行 / 竞态 / 逻辑漏洞等无法靠喂输入复现的一律跳过。
+#: 不纳入：401 内存泄漏（运行时不产生崩溃信号）、457 未初始化变量（UB 但不保证复现），
+#: 这类靠静态核验 / LLM 复核，不进 fuzz 闭环。
 MEMORY_CWES = frozenset({
     "119",  # Improper Restriction of Operations within the Memory Bounds
     "120",  # Classic Buffer Overflow
@@ -75,6 +77,8 @@ MEMORY_CWES = frozenset({
     "416",  # Use After Free
     "417",  # Incorrect Update of Resource Management (login ghost / misc)
     "134",  # Uncontrolled Format String
+    "476",  # NULL Pointer Dereference（解引用空指针 → SEGV/ASan null-deref）
+    "369",  # Divide By Zero（整数除零 → SIGFPE/UBSan integer-divide-by-zero）
 })
 
 #: 单次运行超时秒数（AutoSafeCoder 取 6s；这里取 5s 更保守）
@@ -142,6 +146,10 @@ _CRASH_MARKS = (
     "Segmentation fault",  # Linux SIGSEGV shell 文案
     "segmentation violation",
     "access violation",  # Windows 访问违例
+    "Floating point exception",  # Linux SIGFPE 文案（整数除零）
+    "division by zero",  # UBSan integer-divide-by-zero 文案
+    "null pointer",  # ASan null-deref 文案
+    "use of null pointer",
 )
 
 
@@ -425,22 +433,24 @@ def _gen_calls(func_name: str, params: List[str]) -> List[str]:
     has_length = any(r == "length" for r in roles)
     calls: List[str] = []
 
-    def args_for(malloc_size: str, str_literal: Optional[str], int_val: str) -> List[str]:
+    def args_for(malloc_size: str, str_literal: Optional[str], int_val: str,
+                 null_ptr: bool = False) -> List[str]:
         args: List[str] = []
         for r in roles:
             if r == "buffer":
-                args.append(str_literal if str_literal is not None
-                            else f"(char*)malloc({malloc_size})")
+                args.append("NULL" if null_ptr else (str_literal if str_literal is not None
+                            else f"(char*)malloc({malloc_size})"))
             elif r == "ptr":
-                args.append(f"(char*)malloc({malloc_size})")
+                args.append("NULL" if null_ptr else f"(char*)malloc({malloc_size})")
             elif r in ("length", "int"):
                 args.append(int_val)
             else:
                 args.append("0")
         return args
 
-    def build(malloc_size: str, str_literal: Optional[str], int_val: str) -> str:
-        return f"{func_name}({', '.join(args_for(malloc_size, str_literal, int_val))});"
+    def build(malloc_size: str, str_literal: Optional[str], int_val: str,
+              null_ptr: bool = False) -> str:
+        return f"{func_name}({', '.join(args_for(malloc_size, str_literal, int_val, null_ptr))});"
 
     # 1) 越界联动：小缓冲 + 大长度 / 负长度（最高风险，优先入列）
     if has_buffer and has_length:
@@ -453,6 +463,12 @@ def _gen_calls(func_name: str, params: List[str]) -> List[str]:
         str_seeds = list(_STR_SEEDS) + [_random_str_seed()]
         for seed in str_seeds:
             calls.append(build("0", seed, "0"))
+
+    # 2b) NULL 指针组合：触发 NULL 解引用（CWE-476）。指针位传 NULL，
+    #     其余参数配整数种子；与 malloc/串字面量组合互不重复。
+    if any(r in ("buffer", "ptr") for r in roles):
+        for iv in ("0", "-1", "1"):
+            calls.append(build("0", None, iv, null_ptr=True))
 
     # 3) malloc 异常尺寸缓冲 + 长度 / 整数种子
     for size in _MALLOC_SIZES:
