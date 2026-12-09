@@ -18,8 +18,9 @@
 
 用法::
 
-    python tools/run_eval_detection.py --limit 4          # 抽样：两集各跑前 4 条
-    python tools/run_eval_detection.py --single-only      # 只跑单标签集
+    python tools/run_eval_detection.py --sample-n 4        # 分层抽样：label/CWE 各取 4 条
+    python tools/run_eval_detection.py --limit 4           # 顺序抽样：两集各跑前 4 条
+    python tools/run_eval_detection.py --single-only       # 只跑单标签集
     python tools/run_eval_detection.py --pairs-only       # 只跑成对集
     python tools/run_eval_detection.py                    # 全量
 """
@@ -100,10 +101,25 @@ def _load_existing(path: Path, key: str) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def run_single(rows: List[Dict[str, Any]], *, limit: int = 0) -> List[Dict[str, Any]]:
+def _stratify(rows: List[Dict[str, Any]], key_fn: Any, n: int) -> List[Dict[str, Any]]:
+    """按 ``key_fn`` 分组，每组各取前 ``n`` 条；保持原顺序，避免顺序截断全落同类。"""
+    if not n:
+        return rows
+    groups: Dict[Any, List[Dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(key_fn(row), []).append(row)
+    picked: List[Dict[str, Any]] = []
+    for group in groups.values():
+        picked.extend(group[:n])
+    return picked
+
+
+def run_single(rows: List[Dict[str, Any]], *, limit: int = 0, sample_n: int = 0) -> List[Dict[str, Any]]:
     app = build_graph()
     SRC_DIR.mkdir(parents=True, exist_ok=True)
-    if limit:
+    if sample_n:
+        rows = _stratify(rows, lambda r: r.get("label", r.get("target")), sample_n)
+    elif limit:
         rows = rows[:limit]
     existing = _load_existing(SINGLE_OUT, "id")
     records: List[Dict[str, Any]] = []
@@ -140,9 +156,11 @@ def run_single(rows: List[Dict[str, Any]], *, limit: int = 0) -> List[Dict[str, 
     return records
 
 
-def run_pairs(rows: List[Dict[str, Any]], *, limit: int = 0) -> List[Dict[str, Any]]:
+def run_pairs(rows: List[Dict[str, Any]], *, limit: int = 0, sample_n: int = 0) -> List[Dict[str, Any]]:
     app = build_graph()
-    if limit:
+    if sample_n:
+        rows = _stratify(rows, lambda r: r.get("cwe") or "", sample_n)
+    elif limit:
         rows = rows[:limit]
     existing = _load_existing(PAIR_OUT, "pair_id")
     records: List[Dict[str, Any]] = []
@@ -186,7 +204,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--single", default=str(SINGLE_CASES))
     parser.add_argument("--pairs", default=str(PAIR_CASES))
-    parser.add_argument("--limit", type=int, default=0, help="每集只跑前 N 条（抽样调试）")
+    parser.add_argument("--limit", type=int, default=0, help="每集只跑前 N 条（顺序抽样调试）")
+    parser.add_argument("--sample-n", type=int, default=0,
+                        help="分层抽样：单标签按 label、成对按 CWE，各取前 N 条")
     parser.add_argument("--single-only", action="store_true")
     parser.add_argument("--pairs-only", action="store_true")
     parser.add_argument("--out-dir", default=str(EVAL_DIR))
@@ -201,8 +221,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.pairs_only:
         rows = _load_rows(Path(args.single))
-        print(f"[single] {len(rows)} 条（limit={args.limit}）")
-        samples = run_single(rows, limit=args.limit)
+        print(f"[single] {len(rows)} 条（limit={args.limit} sample_n={args.sample_n}）")
+        samples = run_single(rows, limit=args.limit, sample_n=args.sample_n)
         _write_jsonl(out_dir / "single_label.jsonl", samples)
         metrics["classification"] = eval_detection.classification_metrics(
             [eval_detection.normalize_sample(r) for r in samples]
@@ -210,8 +230,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.single_only:
         rows = _load_rows(Path(args.pairs))
-        print(f"[pairs] {len(rows)} 条（limit={args.limit}）")
-        pairs = run_pairs(rows, limit=args.limit)
+        print(f"[pairs] {len(rows)} 条（limit={args.limit} sample_n={args.sample_n}）")
+        pairs = run_pairs(rows, limit=args.limit, sample_n=args.sample_n)
         _write_jsonl(out_dir / "pairs.jsonl", pairs)
         metrics["pair"] = eval_detection.pair_accuracy(
             [eval_detection.normalize_pair(r) for r in pairs]

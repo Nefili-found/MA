@@ -21,7 +21,7 @@ from tools.eval_detection import (
     normalize_sample,
     pair_accuracy,
 )
-from tools.run_eval_detection import _sample_verdict
+from tools.run_eval_detection import _sample_verdict, _stratify
 
 
 def sample(label, pred, cwe="CWE-125", sid="x"):
@@ -151,6 +151,27 @@ class LoadJsonlTest(unittest.TestCase):
             path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
             result = evaluate_jsonl(path, paired=True)
             self.assertEqual(result["pair"]["correct"], 1)
+
+
+class StratifyTest(unittest.TestCase):
+    def test_group_each_takes_n(self):
+        rows = [
+            {"label": 0, "id": "n1"}, {"label": 1, "id": "p1"},
+            {"label": 0, "id": "n2"}, {"label": 1, "id": "p2"},
+            {"label": 1, "id": "p3"},
+        ]
+        out = _stratify(rows, lambda r: r["label"], 1)
+        ids = {r["id"] for r in out}
+        self.assertEqual(ids, {"n1", "p1"})
+
+    def test_n_zero_returns_all(self):
+        rows = [{"label": 0, "id": "a"}, {"label": 1, "id": "b"}]
+        self.assertEqual(_stratify(rows, lambda r: r["label"], 0), rows)
+
+    def test_order_preserved_within_group(self):
+        rows = [{"label": 1, "id": "p1"}, {"label": 1, "id": "p2"}, {"label": 0, "id": "n1"}]
+        out = _stratify(rows, lambda r: r["label"], 2)
+        self.assertEqual([r["id"] for r in out], ["p1", "p2", "n1"])
 
 
 class SampleVerdictTest(unittest.TestCase):
