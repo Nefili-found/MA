@@ -42,6 +42,11 @@ verify:
   injection:
     enabled: true
     note: "静态源码核验 + 可选运行时探针；探针须在隔离沙箱显式开启"
+  # 第三路符号执行（angr，子进程隔离到独立 Python 3.12 venv）：补强证据。
+  # reachable 0.85，不单方推翻有罪结论、也不单方把 uncertain 翻 accept；缺解释器 /
+  # 缺 angr / 超时降级 unavailable。默认关闭（VERIFY_SYMBOLIC_ENABLED=0）。
+  symbolic:
+    enabled: false
 
 logging:
   enabled: true

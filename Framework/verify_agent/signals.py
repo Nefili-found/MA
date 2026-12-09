@@ -20,6 +20,7 @@ from observability import log_event
 from tools.dynamic_check import CONF_DYNAMIC_CRASH, dynamic_check
 from tools.injection_check import CONF_INJECTION_EVIDENCE, injection_check
 from tools.injection_runtime import CONF_INJECTION_RUNTIME, injection_runtime
+from tools.symbolic_check import CONF_SYMBOLIC_REACHABLE, symbolic_check
 from tools.verify_taint import VERDICT_TO_STATUS, verify_taint
 from verify_agent.execution import execute
 
@@ -30,6 +31,7 @@ def tool_signal(
     dynamic_enabled: bool = False,
     injection_enabled: bool = False,
     injection_runtime_enabled: bool = False,
+    symbolic_enabled: bool = False,
     execution: Any = None,
 ) -> Dict[str, Any]:
     """工具信号：直接调用 verify_taint，不调 LLM。
@@ -112,6 +114,24 @@ def tool_signal(
             tool_sig["verdict"] = "accept"
             tool_sig["confidence"] = max(tool_sig["confidence"], confidence_value)
             tool_sig["reason"] += f"；{name} 证据：" + str(result.get("reason") or "")
+    # 第三路符号执行（补强证据）：只并入证据与置信度，不单方翻 verdict。
+    # 按 DESIGN §6.1：不具备单方 overturn 资格——不能单方推翻有罪结论，也不单方把
+    # uncertain 翻成 accept；reachable 仅把置信度提到 0.85，verdict 保持原工具信号。
+    if symbolic_enabled:
+        try:
+            sym = execute(execution, "symbolic", symbolic_check, hypothesis,
+                          context, enabled=True)
+        except Exception as exc:  # 符号工具异常绝不影响静态/动态信号
+            log_event("verify.symbolic_failed", level="warn",
+                      error=f"{type(exc).__name__}: {exc}")
+            sym = None
+        if isinstance(sym, dict):
+            tool_sig["evidence"]["symbolic"] = sym.get("evidence") or {}
+            if str(sym.get("verdict") or "").lower() == "accept":
+                tool_sig["confidence"] = max(
+                    tool_sig["confidence"], CONF_SYMBOLIC_REACHABLE
+                )
+                tool_sig["reason"] += "；符号证据：" + str(sym.get("reason") or "")
     return tool_sig
 
 

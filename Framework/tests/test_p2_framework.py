@@ -29,6 +29,7 @@ from tools.injection_runtime import (  # noqa: E402
 )
 import tools.injection_runtime as ir  # noqa: E402
 from tools.analysis_backends import (  # noqa: E402
+    AngrSymbolic,
     get_symbolic_backend,
     get_taint_backend,
 )
@@ -182,17 +183,23 @@ def t_probe_skip_paths() -> None:
         ir.ENABLED = False
 
 
-# 6) 抽象后端：未接入时返回 unavailable，不产出 findings
+# 6) 抽象后端：未接入 / 环境不可用时返回 unavailable，不产出 findings
 def t_unavailable_backends() -> None:
-    sb = get_symbolic_backend()
-    res = sb.analyze("void f() { }", [], ["system"], {})
-    assert res["status"] == "unavailable"
-    assert res["findings"] == []
-
+    # taint 后端未接入 → 占位 unavailable。
     tb = get_taint_backend()
     res2 = tb.track("void f() { }", ["input"], ["system"], {})
     assert res2["status"] == "unavailable"
     assert res2["findings"] == []
+
+    # symbolic angr 已注册；模拟运行环境不可用（available=False），工厂回退占位 unavailable。
+    AngrSymbolic.available = lambda self: False  # type: ignore[assignment]
+    try:
+        sb = get_symbolic_backend()
+        res = sb.analyze("void f() { }", [], ["system"], {})
+        assert res["status"] == "unavailable"
+        assert res["findings"] == []
+    finally:
+        del AngrSymbolic.available
 
 
 def main() -> int:

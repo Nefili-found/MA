@@ -110,6 +110,7 @@ def verify_findings(
             injection_runtime_enabled=getattr(
                 settings, "verify_injection_runtime_enabled", False
             ),
+            symbolic_enabled=getattr(settings, "verify_symbolic_enabled", False),
             execution=execution,
         )
         # 【路径安全去重】保留每条候选的原始路径与条件（仅开启 preserve_paths 时存在）

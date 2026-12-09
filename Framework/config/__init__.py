@@ -77,6 +77,7 @@ class Settings:
     verify_dynamic_enabled: bool = False
     verify_injection_enabled: bool = False
     verify_injection_runtime_enabled: bool = False
+    verify_symbolic_enabled: bool = False
     # 单 finding 的验证执行墙钟预算（秒）：编译/种子/运行/最小化共享同一截止时间
     verify_execution_timeout: float = 120.0
     # 去重时保留每条候选的原始路径与条件（默认关 = 现行为）
@@ -202,6 +203,15 @@ def load_settings(config_path: Optional[str] = None) -> Settings:
                 verify_cfg.get(
                     "injection_runtime_enabled",
                     (verify_cfg.get("injection_runtime") or {}).get("enabled", False),
+                ),
+            )
+        ),
+        verify_symbolic_enabled=_as_bool(
+            os.getenv(
+                "VERIFY_SYMBOLIC_ENABLED",
+                verify_cfg.get(
+                    "symbolic_enabled",
+                    (verify_cfg.get("symbolic") or {}).get("enabled", False),
                 ),
             )
         ),
