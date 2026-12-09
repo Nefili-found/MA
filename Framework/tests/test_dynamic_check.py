@@ -33,6 +33,8 @@ from tools.dynamic_check import (
     _rank_by_coverage,
     _neighbor_mutate,
     _is_crash,
+    _attribute_crash,
+    _ATTRIBUTIONS_ACCEPTABLE,
     _parse_llm_seeds,
     _merge_seeds,
     _llm_seeds,
@@ -292,6 +294,56 @@ assert _is_crash(1, "Segmentation fault (core dumped)", False), "SEGV 文案在�
 assert _is_crash(1, "", True), "sanitizer 在位时非零退出码可采信"
 assert not _is_crash(0, "", True), "退出码 0 不应判崩"
 print("[23] conservative crash gate: mark-only fallback when sanitizer missing")
+
+# 23b) 崩溃归属：栈帧映射回目标函数 / sink / harness 包装 / 非法输入。
+ASAN_TARGET_SINK = """\
+==1234==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000123
+READ of size 4 at 0x602000000123 thread T0
+    #0 0x7faa in memcpy (.../sanitizer_common_interceptors_memintrinsics.inc:117:11)
+    #1 0x7fbb in memcpy (.../string_fortified.h:29:1)
+    #2 0x55cc in copy_name /tmp/ws/harness.c:29:5
+    #3 0x55dd in seed_0 /tmp/ws/harness.c:33:3
+    #4 0x55ee in main /tmp/ws/harness.c:39:1
+"""
+attr = _attribute_crash(ASAN_TARGET_SINK, "copy_name")
+assert attr["attribution"] == "target_sink", attr
+assert attr["target_frame"] == {"function": "copy_name",
+                                "file": "/tmp/ws/harness.c", "line": 29}
+assert attr["sink_frame"]["function"] == "memcpy"
+assert attr["crash_class"] == "heap-buffer-overflow"
+assert len(attr["frames"]) == 5
+assert attr["attribution"] in _ATTRIBUTIONS_ACCEPTABLE
+
+ASAN_TARGET = """\
+==1234==ERROR: AddressSanitizer: stack-buffer-overflow
+    #1 0x55cc in copy_name /tmp/ws/harness.c:21:5
+    #2 0x55dd in seed_0 /tmp/ws/harness.c:33:3
+"""
+attr2 = _attribute_crash(ASAN_TARGET, "copy_name")
+assert attr2["attribution"] == "target", attr2
+assert attr2["sink_frame"] is None
+assert attr2["target_frame"]["line"] == 21
+
+ASAN_HARNESS = """\
+==1234==ERROR: AddressSanitizer: SEGV on unknown address
+    #0 0x55ee in main /tmp/ws/harness.c:39:1
+"""
+attr3 = _attribute_crash(ASAN_HARNESS, "copy_name")
+assert attr3["attribution"] == "harness", attr3
+assert attr3["target_frame"] is None
+assert attr3["attribution"] not in _ATTRIBUTIONS_ACCEPTABLE
+
+ASAN_INPUT_INVALID = """\
+==1234==ERROR: AddressSanitizer: negative-size-param: (size=-1)
+    #0 0x55cc in copy_name /tmp/ws/harness.c:21:5
+"""
+attr4 = _attribute_crash(ASAN_INPUT_INVALID, "copy_name")
+assert attr4["attribution"] == "input_invalid", attr4
+assert attr4["crash_class"] == "negative-size-param"
+
+attr5 = _attribute_crash("no stack frame at all", "copy_name")
+assert attr5["attribution"] == "unknown", attr5
+print("[23b] crash attribution maps to target / sink / harness / invalid-input")
 
 # 24) LLM 输出解析：合法语句保留，注释/围栏/非本函数调用/重复行丢弃
 LLM_RAW = """```c

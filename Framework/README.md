@@ -297,6 +297,14 @@ START ──┼─> B ─┼─> D ─> END
 - 产物：`test_data/repair_eval_cases.jsonl`（只存文件指针、sha256 与行号记账，不复制源码），
   供 `repair/intake.py` 与 `tools/run_detection_cases.py` 消费。
 
+### 建库语料（训练集，与评测集互斥）
+
+- `patchdb_cvefixes_for_appatch_train/`：306 对漏洞/修复片段，由 `kbcore/pairs.py` 扫描入库
+  （`configs/kb.yaml` 的 `pairs_root`），供知识库双视图检索；**不**进入 held-out 评测。
+- 每对目录含 `*_vul.c` / `*_nonvul.c`（612 个 `.c`）；其中 103 对另带 `.ast` / `.patterns` /
+  `.diff` 旁证工件；覆盖 CWE-125 / 190 / 401 / 457 / 476 / 787。
+- 本地计数：612 `.c` + 206 `.ast` + 103 `.diff` + 103 `.patterns`，共 1024 文件 / 17.6 MB。
+
 ---
 
 ## 已知限制

@@ -173,6 +173,90 @@ def _is_crash(rc: int, blob: str, sanitizer_on: bool) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 崩溃归属：把崩溃栈帧映射回目标函数 / 危险 sink / harness 包装层 / 非法输入
+# ---------------------------------------------------------------------------
+#: 已知危险 sink（libc / 运行库拦截点）：目标函数经这些点崩溃时记为 target_sink。
+_SINK_FUNCS = frozenset({
+    "memcpy", "memmove", "memset", "strcpy", "strncpy", "strcat", "strncat",
+    "sprintf", "snprintf", "vsprintf", "strdup", "gets", "system", "popen",
+    "execl", "execlp", "execv", "execvp", "execve", "sqlite3_exec",
+    "malloc", "calloc", "realloc", "free",
+})
+
+#: 非法输入 / 参数合法性类崩溃：属于参数校验问题，与缓冲区越界缺陷分开归属。
+_INPUT_INVALID_MARKS = (
+    "negative-size-param",
+    "null-argument",
+    "invalid-argument",
+    "negative-length",
+    "invalid-allocation-size",
+)
+
+#: ASan/UBSan 栈帧，兼容两种定位格式：
+#:   #2 0x... in copy_name /tmp/harness.c:29:10
+#:   #0 0x... in memcpy (.../memintrinsics.inc:117:11)
+_FRAME_HEAD_RE = re.compile(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+(?P<fn>\S+)")
+_LOC_RE = re.compile(r"(?P<file>\S+?):(?P<line>\d+)(?::\d+)?")
+_CRASH_CLASS_RE = re.compile(r"(?:AddressSanitizer|UndefinedBehaviorSanitizer):\s*(?P<cls>[\w-]+)")
+
+#: 崩溃达到目标、可作为有罪证据的归属类别；harness / unknown 未达目标，拒绝提权。
+_ATTRIBUTIONS_ACCEPTABLE = frozenset({"target", "target_sink", "input_invalid"})
+
+
+def _parse_frames(blob: str) -> List[Dict[str, Any]]:
+    """解析 sanitizer 栈帧为 [{function, file, line}]，按栈顺序保留。"""
+    frames: List[Dict[str, Any]] = []
+    for raw in blob.splitlines():
+        head = _FRAME_HEAD_RE.search(raw)
+        if not head:
+            continue
+        loc_m = _LOC_RE.search(raw)
+        file = loc_m.group("file").strip("()") if loc_m else ""
+        line = int(loc_m.group("line")) if loc_m else None
+        frames.append({"function": head.group("fn"), "file": file, "line": line})
+    return frames
+
+
+def _attribute_crash(blob: str, func_name: str) -> Dict[str, Any]:
+    """解析崩溃栈帧，把崩溃归属到目标函数 / sink / harness 包装 / 非法输入。
+
+    返回字段：
+
+    * ``attribution``: ``target``（目标函数内直接崩溃）、``target_sink``
+      （目标函数经危险 sink 崩溃）、``input_invalid``（非法输入参数异常）、
+      ``harness``（仅 harness/main/seed 包装或运行库，未达目标函数）、``unknown``；
+    * ``target_frame`` / ``sink_frame``: ``{function, file, line}`` 或 None；
+    * ``frames``: 解析出的帧列表；``crash_class``: sanitizer 崩溃类别。
+
+    归属到 ``harness`` / ``unknown`` 时崩溃并未触及被测函数，不作为有罪证据，
+    避免把 harness 自身缺陷、包装层或运行库初始化问题误报为目标漏洞。
+    """
+    frames = _parse_frames(blob)
+    cls_m = _CRASH_CLASS_RE.search(blob)
+    crash_class = cls_m.group("cls") if cls_m else "crash"
+
+    target_frame = next((f for f in frames if f["function"] == func_name), None)
+    sink_frame = next((f for f in frames if f["function"] in _SINK_FUNCS), None)
+
+    if any(mark in blob for mark in _INPUT_INVALID_MARKS):
+        attribution = "input_invalid"
+    elif target_frame is not None:
+        attribution = "target_sink" if sink_frame is not None else "target"
+    elif frames:
+        attribution = "harness"
+    else:
+        attribution = "unknown"
+
+    return {
+        "attribution": attribution,
+        "target_frame": target_frame,
+        "sink_frame": sink_frame,
+        "frames": frames,
+        "crash_class": crash_class,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 小工具
 # ---------------------------------------------------------------------------
 def _norm_cwe(raw: Any) -> str:
@@ -1135,6 +1219,7 @@ def dynamic_check(
         crash_call = ""
         crash_mark = "crash"
         crash_blob = ""
+        crash_attr: Dict[str, Any] = {"attribution": "unknown"}
         seeds_ran = 0
         timeouts = 0
         second_round: List[str] = []
@@ -1153,10 +1238,21 @@ def dynamic_check(
                 continue
             seeds_ran += 1
             signatures[i] = _coverage_signature(workdir)
-            if _is_crash(rc, blob, bool(san_flags)):
-                crash_mark = next((mk for mk in _CRASH_MARKS if mk in blob), "crash")
-                crash_idx, crash_call, crash_blob = i, call, blob
-                break
+            if not _is_crash(rc, blob, bool(san_flags)):
+                continue
+            attr = _attribute_crash(blob, func_name)
+            if attr["attribution"] not in _ATTRIBUTIONS_ACCEPTABLE:
+                # 崩溃未触及被测函数（harness 包装层 / 运行库初始化 / 栈帧无法解析），
+                # 不作为目标漏洞的有罪证据，继续尝试后续种子。
+                log_event("dynamic_check.crash_unattributed",
+                          finding_id=finding_id, seed_index=i,
+                          attribution=attr["attribution"],
+                          crash_class=attr["crash_class"])
+                continue
+            crash_mark = next((mk for mk in _CRASH_MARKS if mk in blob), "crash")
+            crash_idx, crash_call, crash_blob = i, call, blob
+            crash_attr = attr
+            break
 
         # 第二轮：覆盖率引导邻域变异（仅开启覆盖反馈时；链路已在本机 clang 实测打通）
         if crash_idx is None and COVERAGE_ENABLED:
@@ -1173,12 +1269,21 @@ def dynamic_check(
                     break
                 crashed, s_blob = _run_single_call(s_call)
                 seeds_ran += 1
-                if crashed:
-                    crash_mark = next((mk for mk in _CRASH_MARKS if mk in s_blob),
-                                      "crash")
-                    crash_idx = len(calls) + j
-                    crash_call, crash_blob = s_call, s_blob
-                    break
+                if not crashed:
+                    continue
+                s_attr = _attribute_crash(s_blob, func_name)
+                if s_attr["attribution"] not in _ATTRIBUTIONS_ACCEPTABLE:
+                    log_event("dynamic_check.crash_unattributed",
+                              finding_id=finding_id, seed_index=len(calls) + j,
+                              attribution=s_attr["attribution"],
+                              crash_class=s_attr["crash_class"])
+                    continue
+                crash_mark = next((mk for mk in _CRASH_MARKS if mk in s_blob),
+                                  "crash")
+                crash_idx = len(calls) + j
+                crash_call, crash_blob = s_call, s_blob
+                crash_attr = s_attr
+                break
 
         if crash_idx is not None:
             min_call, min_record = _minimize_call(crash_call, replay=_replay_single)
@@ -1188,13 +1293,18 @@ def dynamic_check(
                 "confidence": CONF_DYNAMIC_CRASH,
                 "outcome": OUTCOME_CRASH,
                 "reason": (
-                    f"动态执行复现运行时错误（{crash_mark}，"
-                    f"种子 #{crash_idx + 1}/{len(calls)}）"
+                    f"动态执行复现运行时错误（{crash_mark}，归属 "
+                    f"{crash_attr['attribution']}，种子 #{crash_idx + 1}/{len(calls)}）"
                 ),
                 "evidence": {
                     "crash": True,
                     "outcome": OUTCOME_CRASH,
                     "crash_type": crash_mark,
+                    "attribution": crash_attr["attribution"],
+                    "target_frame": crash_attr.get("target_frame"),
+                    "sink_frame": crash_attr.get("sink_frame"),
+                    "crash_class": crash_attr.get("crash_class", "crash"),
+                    "stack_frames": crash_attr.get("frames", []),
                     "trigger_call": min_call,
                     "trigger_calls": [min_call],
                     "minimization": min_record,
