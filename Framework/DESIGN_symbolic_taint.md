@@ -74,10 +74,14 @@ D 层现有两条验证路径：
 
 ## 7. 环境决策记录（本轮评估）
 
-- **当前阶段不默认启用真实引擎**：候选 angr 为 Python 重依赖（claripy / z3 / archinfo / pyvex / unicorn 等），加载慢，原生绑定在 Windows 原生环境支持有限；符号执行还存在路径爆炸风险。本交付链路以静态启发式 + 动态执行为主，符号 / 污点保持接口预留，工厂返回 `unavailable`。
-- **Python 版本受限实测（2026-12-09，WSL Ubuntu / venv Python 3.14.4）**：
+- **当前阶段不默认启用真实引擎**：候选 angr 为 Python 重依赖（z3 / archinfo / pyvex / unicorn 等），加载慢，复杂二进制路径爆炸明显。本交付链路以静态启发式 + 动态执行为主，符号 / 污点保持接口预留，工厂返回 `unavailable`。
+- **Python 3.14 受限实测（2026-12-09，WSL Ubuntu / venv Python 3.14.4）**：
   - `pip install angr` 解析失败（ResolutionImpossible）：`cooldict` / `cppheaderparser` / `mulpyplexer` 无适配 3.14 的发行版；
-  - `claripy 9.3.7` 与 `z3-solver` 虽可安装，但缺 `pyvex` / `cle` / `archinfo` 的 IR  lifting 能力，无法独立构成符号执行后端；
-  - 结论：当前 Python 3.14 环境下第三路不具备真实接入条件，**不硬凑残缺栈**。待稳定 Python（3.11–3.13）且 angr 整套依赖可装后，再按下方插拔路径接入。
+  - 结论：当前主链路 Python 3.14 环境下第三路不具备真实接入条件，**不硬凑残缺栈**。
+- **Python 3.12 环境实测（2026-12-09，WSL Ubuntu / `.venv-py312`）**：
+  - 用 `uv` 拉取独立 CPython 3.12.16 并建独立 venv（不污染系统 Python）；`angr 10.0.8` + `pyvex / cle / archinfo` + `z3-solver 5.4.1.0` 整套安装成功；
+  - 符号链路验证通过：`angr.claripy` 可建 `BVS/BVV`，独立 `Solver` 加约束 `x==1337` 可满足并求值 1337；`angr.Project` 加载静态 ELF、`entry_state`、`SimulationManager` 探索跑通；
+  - **依赖注意**：angr 10.x 不再依赖独立 `claripy` 包，符号变量经 `angr.claripy` 访问；切勿补装独立 `claripy`——它会把 `z3-solver` 降到 4.13.0，导致 angr 找不到 `libz3.so.5.4` 而 ImportError；
+  - **接入约束（待决策）**：主链路 `.venv` 为 Python 3.14，无法在同进程 import angr。后端落地三选一：① 主链路整体迁到 3.12 venv；② angr 后端走子进程隔离，由 3.12 venv 解释器运行、主链路 JSON 通信；③ 暂留接口，仅在 3.12 环境显式启用。
 - **后续接入环境**：建议在 WSL2 / Docker Linux 口径安装引擎，隔离于主链路；必须设定路径步数、求解超时与内存上限，后端不可用即降级 `unavailable`，不阻断 A/B/C 编排。
 - **接入顺序**：实现后端类 → `register_backend` 注册 → 工厂取用 → 作为第三路信号并入 `combine` → 单独标定置信度档位 → 与现有 `verify_taint` / `dynamic_check` 证据做冲突合并。
