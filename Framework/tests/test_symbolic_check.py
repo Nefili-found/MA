@@ -12,6 +12,8 @@ from tools.symbolic_check import (
     CONF_SYMBOLIC_UNREACHABLE,
     symbolic_check,
 )
+from verify_agent.report_builder import build_final_report
+from verify_agent.repair_projection import build_repair_input
 import verify_agent.signals as signals
 
 
@@ -123,3 +125,58 @@ def test_symbolic_disabled_not_called(monkeypatch):
     monkeypatch.setattr(signals, "execute", fake_execute)
     signals.tool_signal(_hyp(), _ctx(), symbolic_enabled=False)
     assert "symbolic" not in calls
+
+
+_FUNC = "\n".join([
+    "static int process(char *buf, unsigned int n)",
+    "{",
+    "    if (n == 0)",
+    "        return -1;",
+    "    buf[n - 1] = 0;",
+    "    return 0;",
+    "}",
+])
+
+
+def _finding_with_symbolic() -> dict:
+    return {
+        "id": "A-1",
+        "cwe": "CWE-125",
+        "verdict": "uncertain",
+        "confidence": 0.55,
+        "location": {
+            "file": "x.c",
+            "line_start": 5,
+            "line_end": 5,
+            "function": "process",
+            "function_line_start": 1,
+            "function_line_end": len(_FUNC.splitlines()),
+            "line_source": "ast",
+            "function_resolved_by": "ast",
+        },
+        "evidence": {
+            "path_status": "unverifiable",
+            "path": [],
+            "conditions": [],
+            "blockers": [],
+            "used_tools": ["angr_symbolic"],
+            "symbolic": {"status": "reachable", "reachable": True, "reason": "found=1"},
+        },
+    }
+
+
+def test_final_report_keeps_symbolic_evidence():
+    """最终报告白名单不得丢掉第三路符号证据块。"""
+    final = build_final_report("x.c", [_finding_with_symbolic()])
+    sym = final["findings"][0]["evidence"]["symbolic"]
+    assert sym["status"] == "reachable"
+    assert sym["reachable"] is True
+
+
+def test_repair_projection_keeps_symbolic_evidence():
+    """修复端输入投影同样要保留第三路符号证据块。"""
+    state = {"code": _FUNC, "rel_file": "x.c", "repo": "demo", "commit": "",
+             "case_id": "c1", "line_base": "function"}
+    payload = build_repair_input([_finding_with_symbolic()], "/tmp/x.c", state)
+    sym = payload["cases"][0]["evidence"]["symbolic"]
+    assert sym["status"] == "reachable"

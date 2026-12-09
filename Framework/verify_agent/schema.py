@@ -12,8 +12,10 @@ REQUIRED_AGENTS = ("A", "B", "C")
 
 #: 可选证据块：**只在工具信号真的产生该块时才出键**。缺失时宁可不输出，也不输出
 # 空壳 —— 下游会把空壳读成“判过了 = unknown”（语义污染）。
-# 动态/注入三路插件与去重候选路径都属于这一类。
-EVIDENCE_OPTIONAL_KEYS = ("dynamic", "injection", "injection_runtime", "candidate_paths")
+# 动态/注入/符号三路插件与去重候选路径都属于这一类。
+EVIDENCE_OPTIONAL_KEYS = (
+    "dynamic", "injection", "injection_runtime", "symbolic", "candidate_paths",
+)
 
 #: 最终报告结构（output/final_report.json）。
 # 核验证据已进最终报告（原先只进 view 表）：修复 Agent 需要知道“为什么判它成立/被推翻”，

@@ -11,7 +11,7 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from tools import analysis_backends
 from tools.verify_taint import VERDICT_TO_STATUS
@@ -30,9 +30,26 @@ def _func_name(hypothesis: Dict[str, Any]) -> str:
     return raw.split("::")[-1].strip()
 
 
-def symbolic_check(hypothesis: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
-    """对单个假设跑 angr 符号执行核验，返回与 ``verify_taint`` 同构的工具信号结构。"""
+def symbolic_check(
+    hypothesis: Dict[str, Any],
+    context: Dict[str, Any],
+    enabled: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """对单个假设跑 angr 符号执行核验，返回与 ``verify_taint`` 同构的工具信号结构。
+
+    :param enabled: 应用层开关；显式 ``False`` 直接跳过，不拉起 angr 子进程。
+    """
     context = context or {}
+    if enabled is False:
+        return {
+            "status": "uncertain",
+            "verdict": "uncertain",
+            "confidence": 0.0,
+            "reason": "符号执行已关闭（verify.symbolic.enabled=false）",
+            "evidence": {"skipped": True},
+            "tool_name": TOOL_NAME,
+            "raw_output": {},
+        }
     code = str(context.get("code") or "")
 
     sinks: List[str] = []

@@ -156,7 +156,7 @@ def build_repair_input(
                     "blockers": evidence.get("blockers") or [],
                     **{
                         key: evidence[key]
-                        for key in ("dynamic", "injection", "injection_runtime")
+                        for key in ("dynamic", "injection", "injection_runtime", "symbolic")
                         if key in evidence
                     },
                 },
