@@ -253,8 +253,11 @@ START ──┼─> B ─┼─> D ─> END
 
 | 变量 / 配置 | 作用 |
 | --- | --- |
-| `VERIFY_DYNAMIC_ENABLED` | 应用层动态验证总开关（优先级高于进程级变量） |
-| `VERIFY_INJECTION_ENABLED` | 应用层注入核验总开关 |
+| `VERIFY_DYNAMIC_ENABLED` | 应用层动态验证开关（优先级高于进程级变量，默认关） |
+| `VERIFY_INJECTION_ENABLED` | 应用层注入源码核验开关（与探针独立，默认关） |
+| `VERIFY_INJECTION_RUNTIME_ENABLED` | 应用层注入运行时探针开关（命令 canary / SQL 探针，与静态核验独立，默认关） |
+| `VERIFY_EXECUTION_TIMEOUT` | 单 finding 验证执行墙钟预算（秒）：编译/种子/运行/最小化共享同一截止时间 |
+| `VERIFY_PRESERVE_CANDIDATE_PATHS` | 去重时保留每条候选的原始路径与条件（默认关 = 现行为） |
 | `DYNCHECK_ENABLED` / `DYNCHECK_MAX_ITER` / `DYNCHECK_TIMEOUT` / `DYNCHECK_TOTAL_TIMEOUT` | 动态进程级兜底：开关、变异轮数、单进程/总预算超时 |
 | `DYNCHECK_COVERAGE` | 1=开启覆盖反馈与邻域变异第二轮 |
 | `DYNCHECK_CC` | 显式指定 C 编译器全路径；缺省按 PATH 探测 clang→gcc |

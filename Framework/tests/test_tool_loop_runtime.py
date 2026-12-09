@@ -46,7 +46,8 @@ def check(name: str, fn) -> None:
 
 # 1) 注入开关开启：核验与探针工具都绑定（工具对象存在时才校验身份）
 def t_bind_when_injection_on() -> None:
-    tools = tl.available_tools(dynamic_enabled=True, injection_enabled=True)
+    tools = tl.available_tools(dynamic_enabled=True, injection_enabled=True,
+                               injection_runtime_enabled=True)
     if tl.injection_check_tool is not None:
         assert tl.injection_check_tool in tools, "注入核验工具应被绑定"
     if tl.injection_runtime_tool is not None:
@@ -55,13 +56,15 @@ def t_bind_when_injection_on() -> None:
 
 # 2) 开关关闭：对应工具一律不绑定
 def t_filter_by_switch() -> None:
-    inj_off = tl.available_tools(dynamic_enabled=True, injection_enabled=False)
+    inj_off = tl.available_tools(dynamic_enabled=True, injection_enabled=False,
+                                 injection_runtime_enabled=False)
     if tl.injection_check_tool is not None:
         assert tl.injection_check_tool not in inj_off, "注入开关关闭时不应绑核验工具"
     if tl.injection_runtime_tool is not None:
         assert tl.injection_runtime_tool not in inj_off, "注入开关关闭时不应绑探针工具"
 
-    dyn_off = tl.available_tools(dynamic_enabled=False, injection_enabled=True)
+    dyn_off = tl.available_tools(dynamic_enabled=False, injection_enabled=True,
+                                 injection_runtime_enabled=True)
     if tl.dynamic_check_tool is not None:
         assert tl.dynamic_check_tool not in dyn_off, "动态开关关闭时不应绑动态工具"
 
@@ -81,7 +84,7 @@ def t_dispatch_runtime() -> None:
         hyp = {"finding_id": "rt-1", "cwe": "78"}
         ctx = {"file": "x.c", "code": "system(cmd);"}
         result, record = tl.dispatch_tool("injection_runtime", {}, hyp, ctx,
-                                          inj_on=True)
+                                          runtime_on=True)
         assert calls["n"] == 1, "应恰好调用一次探针"
         assert record["tool"] == "injection_runtime", record
         assert record["args"]["finding_id"] == "rt-1"

@@ -98,7 +98,8 @@ def main() -> int:
         sig.dynamic_check = _fake_dyn_accept
         sig.injection_check = lambda h, c, enabled=True: _base_uncertain()
         sig.injection_runtime = lambda h, c, enabled=True: _base_uncertain()
-        out = sig.tool_signal({"finding_id": "x-1", "cwe": "120"}, {"code": ""})
+        out = sig.tool_signal({"finding_id": "x-1", "cwe": "120"}, {"code": ""},
+                              dynamic_enabled=True)
         assert out["verdict"] == "accept", out
         assert out["confidence"] == sig.CONF_DYNAMIC_CRASH, out
         assert out["evidence"].get("dynamic", {}).get("crash") is True, out
@@ -107,7 +108,8 @@ def main() -> int:
         # 2) 注入静态核验 accept 提权：静态 uncertain + 注入源码证据 → accept / 0.88
         sig.dynamic_check = lambda h, c, enabled=True: _base_uncertain()
         sig.injection_check = _fake_inj_accept
-        out2 = sig.tool_signal({"finding_id": "x-2", "cwe": "78"}, {"code": ""})
+        out2 = sig.tool_signal({"finding_id": "x-2", "cwe": "78"}, {"code": ""},
+                               injection_enabled=True)
         assert out2["verdict"] == "accept", out2
         assert out2["confidence"] == sig.CONF_INJECTION_EVIDENCE, out2
         assert out2["evidence"].get("injection", {}).get("direct_input") is True, out2
@@ -116,7 +118,8 @@ def main() -> int:
         # 3) 注入探针 accept 提权：静态 uncertain + 探针复现 → accept / 0.90
         sig.injection_check = lambda h, c, enabled=True: _base_uncertain()
         sig.injection_runtime = _fake_rt_accept
-        out3 = sig.tool_signal({"finding_id": "x-3", "cwe": "78"}, {"code": ""})
+        out3 = sig.tool_signal({"finding_id": "x-3", "cwe": "78"}, {"code": ""},
+                               injection_runtime_enabled=True)
         assert out3["verdict"] == "accept", out3
         assert out3["confidence"] == sig.CONF_INJECTION_RUNTIME, out3
         assert out3["evidence"].get("injection_runtime", {}).get("reproduced") is True, out3
@@ -140,6 +143,7 @@ def main() -> int:
             {"finding_id": "x-5", "cwe": "78"},
             {"code": ""},
             injection_enabled=False,
+            injection_runtime_enabled=False,
         )
         assert rt_calls["n"] == 0, "开关关闭时不应调用 injection_runtime"
         assert "injection" not in out5["evidence"], out5["evidence"]
