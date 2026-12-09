@@ -21,6 +21,7 @@ from tools.eval_detection import (
     normalize_sample,
     pair_accuracy,
 )
+from tools.run_eval_detection import _sample_verdict
 
 
 def sample(label, pred, cwe="CWE-125", sid="x"):
@@ -150,6 +151,20 @@ class LoadJsonlTest(unittest.TestCase):
             path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
             result = evaluate_jsonl(path, paired=True)
             self.assertEqual(result["pair"]["correct"], 1)
+
+
+class SampleVerdictTest(unittest.TestCase):
+    def test_any_accept_wins(self):
+        findings = [{"verdict": "reject"}, {"verdict": "accept"}, {"verdict": "uncertain"}]
+        self.assertEqual(_sample_verdict(findings), "accept")
+
+    def test_negative_priority_without_accept(self):
+        self.assertEqual(_sample_verdict([{"verdict": "challenge"}, {"verdict": "reject"}]), "reject")
+        self.assertEqual(_sample_verdict([{"verdict": "challenge"}, {"verdict": "uncertain"}]), "challenge")
+        self.assertEqual(_sample_verdict([{"verdict": "uncertain"}]), "uncertain")
+
+    def test_empty_is_uncertain(self):
+        self.assertEqual(_sample_verdict([]), "uncertain")
 
 
 if __name__ == "__main__":
