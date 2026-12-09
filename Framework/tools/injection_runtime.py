@@ -60,7 +60,7 @@ _INT_RET_RE = re.compile(r"\b(int|long|short|size_t|unsigned)\b", re.IGNORECASE)
 _FUNC_RE = re.compile(
     r"(?P<prefix>(?:static\s+|extern\s+|inline\s+)*)"
     r"(?P<ret>(?:const\s+)?(?:void|int|long|short|char|float|double|size_t|unsigned\s+\w+|"
-    r"\w+\s*\*+|\w+))\s+"
+    r"\w+(?:\s*\*)+|\w+))\s*"
     r"(?P<name>[A-Za-z_]\w*)\s*\((?P<params>[^;{}()]*)\)\s*\{",
 )
 
@@ -73,12 +73,14 @@ def _norm_cwe(raw: Any) -> str:
 def _toolchain() -> Optional[str]:
     """探测可用 C 工具链；返回编译器路径，都没有则 None。
 
-    优先级：``DYNCHECK_CC`` 显式路径 → PATH 中的 clang → gcc，口径同 dynamic_check。
+    优先级：``DYNCHECK_CC`` 显式路径 → 平台自适应顺序，口径同 dynamic_check。
+    Linux/WSL 下 gcc 优先（libasan 在系统默认路径）；Windows/MinGW 下 clang 优先。
     """
     cc_env = os.environ.get("DYNCHECK_CC", "").strip()
     if cc_env and os.path.exists(cc_env):
         return cc_env
-    for exe in ("clang", "gcc"):
+    order = ("gcc", "clang") if os.name == "posix" else ("clang", "gcc")
+    for exe in order:
         path = shutil.which(exe)
         if path:
             return path

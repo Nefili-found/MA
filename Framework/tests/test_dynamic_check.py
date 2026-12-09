@@ -15,6 +15,7 @@ from tools.dynamic_check import (
     NEIGHBOR_TOP_K,
     OUTCOME_DISABLED,
     OUTCOME_NOT_APPLICABLE,
+    OUTCOME_CRASH,
     OUTCOME_SAFE,
     OUTCOME_TOOLCHAIN_MISSING,
     dynamic_check,
@@ -42,6 +43,18 @@ from tools.dynamic_check import (
     _toolchain,
 )
 
+def _exec_available() -> bool:
+    """是否具备"真正复现崩溃"的条件：docker 容器，或本地编译器可链接 sanitizer。
+
+    仅存在 gcc 但工具链未带 ASan/UBSan 运行库（部分 MinGW 构建）时，小范围
+    栈/堆越界不触发 SEGV，正向崩溃用例继续 SKIP，不在此环境断言 accept。
+    """
+    if shutil.which("docker") is not None:
+        return True
+    compiler = _toolchain()
+    return compiler is not None and bool(_sanitizer_flags(compiler, False))
+
+
 SAMPLE_VULN = """
 #include <string.h>
 void copy_name(char *dst, const char *src, int len) {
@@ -52,7 +65,8 @@ void copy_name(char *dst, const char *src, int len) {
 # 1) 语法：动态导入无报错
 print("[1] import OK")
 
-# 2) 内存类 CWE + 本机无 gcc → 优雅跳过，不抛异常
+# 2) 内存类 CWE：无执行环境时优雅跳过（uncertain/0.0）；有可链接 sanitizer 的
+#    编译器或 docker 时，越界样本会被真实复现 → accept/0.92。两种环境都不抛错、不 reject。
 h = {
     "finding_id": "f-001",
     "cwe": "CWE-119",
@@ -60,7 +74,10 @@ h = {
 }
 r = dynamic_check(h, {"code": SAMPLE_VULN})
 print("[2] memory CWE result:", r["verdict"], "| conf:", r["confidence"], "|", r["reason"])
-assert r["verdict"] == "uncertain" and r["confidence"] == 0.0
+if _exec_available():
+    assert r["verdict"] == "accept" and r["confidence"] == CONF_DYNAMIC_CRASH
+else:
+    assert r["verdict"] == "uncertain" and r["confidence"] == 0.0
 
 # 3) 非内存类 CWE → 直接跳过（不会尝试编译）
 h2 = {"finding_id": "f-002", "cwe": "CWE-78", "location": {"function": "copy_name"}}
@@ -79,18 +96,6 @@ print("    sample call:", calls[0])
 r3 = dynamic_check({"finding_id": "f-003", "cwe": "CWE-120"}, {"code": ""})
 print("[5] empty code result:", r3["verdict"], "|", r3["reason"])
 assert r3["verdict"] != "reject"
-
-
-def _exec_available() -> bool:
-    """是否具备"真正复现崩溃"的条件：docker 容器，或本地编译器可链接 sanitizer。
-
-    仅存在 gcc 但工具链未带 ASan/UBSan 运行库（部分 MinGW 构建）时，小范围
-    栈/堆越界不触发 SEGV，正向崩溃用例继续 SKIP，不在此环境断言 accept。
-    """
-    if shutil.which("docker") is not None:
-        return True
-    compiler = _toolchain()
-    return compiler is not None and bool(_sanitizer_flags(compiler, False))
 
 
 # 6) 应用层开关 enabled=False → 直接跳过，不探测工具链、不触发编译/运行
@@ -172,9 +177,9 @@ print("[12] seed index mapping: %d seeds → seed_i + case i" % len(calls2))
 assert r_off["outcome"] == OUTCOME_DISABLED, r_off["outcome"]
 assert r_off["evidence"]["outcome"] == OUTCOME_DISABLED
 assert r2["outcome"] == OUTCOME_NOT_APPLICABLE, r2["outcome"]
-# 无编译器/docker → toolchain_missing；有编译器（即便缺 sanitizer 运行库，
-# 退化普通编译）跑通未崩 → safe。两种环境都绝不 reject。
-assert r["outcome"] in (OUTCOME_TOOLCHAIN_MISSING, OUTCOME_SAFE), r["outcome"]
+# 无编译器/docker → toolchain_missing；有编译器跑通未崩 → safe；有环境且被
+# ASan/运行时错误抓住 → crash。三种环境都绝不 reject。
+assert r["outcome"] in (OUTCOME_TOOLCHAIN_MISSING, OUTCOME_SAFE, OUTCOME_CRASH), r["outcome"]
 assert r["evidence"]["outcome"] == r["outcome"]
 # 未崩 / 降级结果绝不 reject，且带超时计数档（离线无超时，记 0）
 assert r["evidence"].get("timeouts") == 0
@@ -186,12 +191,15 @@ assert any("\\n\\t" in c for c in calls2), "应含特殊转义串种子"
 assert any('"' in c and any(ch.isalnum() for ch in c) for c in calls2)
 print("[14] boundary seeds: INT_MIN + escape literal + random alnum literal present")
 
-# 15) harness 防护片段：rlimit 资源上限与危险信号保持默认处置（Linux 下生效）
+# 15) harness 防护片段：CPU 时间 / 可写文件上限与危险信号保持默认处置（Linux 下生效）
 assert "_apply_limits" in harness_text
 assert "setrlimit" in harness_text
-assert "RLIMIT_AS" in harness_text and "RLIMIT_CPU" in harness_text
+assert "RLIMIT_CPU" in harness_text and "RLIMIT_FSIZE" in harness_text
 assert "#ifdef __linux__" in harness_text
-print("[15] harness guard: rlimit(AS/STACK/CPU/FSIZE) + signal defaults present")
+# 不再设 RLIMIT_AS / RLIMIT_STACK：64 位 ASan 影子内存与栈 guard 段与严格 rlimit 不兼容
+assert "setrlimit(RLIMIT_AS" not in harness_text
+assert "setrlimit(RLIMIT_STACK" not in harness_text
+print("[15] harness guard: rlimit(CPU/FSIZE) + signal defaults present (AS/STACK 不限)")
 
 # ---- 步骤 2/3：最小化二分与覆盖率行级解析（离线用样例文本/回调验证） ----
 
@@ -337,8 +345,14 @@ _os.environ["DYNCHECK_CC"] = _fake_cc
 assert dc._toolchain() == _fake_cc, "DYNCHECK_CC 显式路径应优先返回"
 _os.environ.pop("DYNCHECK_CC", None)
 
-_env = dc._local_env(r"C:\fake\llvm-mingw\bin\clang.exe")
-assert _env["PATH"].startswith(r"C:\fake\llvm-mingw\bin" + _os.pathsep)
+if _os.name == "nt":
+    _fake_cc = r"C:\fake\llvm-mingw\bin\clang.exe"
+    _prefix = r"C:\fake\llvm-mingw\bin"
+else:
+    _fake_cc = "/fake/llvm-mingw/bin/clang"
+    _prefix = "/fake/llvm-mingw/bin"
+_env = dc._local_env(_fake_cc)
+assert _env["PATH"].startswith(_prefix + _os.pathsep)
 assert "PATH" in dc._local_env(None)
 
 _tool, _runner = dc._find_gcov_tool(None)

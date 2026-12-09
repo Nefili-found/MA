@@ -124,7 +124,7 @@ _CWE_RE = re.compile(r"(?:CWE[-_ ]?)?(\d{1,5})", re.IGNORECASE)
 _FUNC_RE = re.compile(
     r"(?P<prefix>(?:static\s+|extern\s+|inline\s+)*)"
     r"(?P<ret>(?:const\s+)?(?:void|int|long|short|char|float|double|size_t|unsigned\s+\w+|"
-    r"\w+\s*\*+|\w+))\s+"
+    r"\w+(?:\s*\*)+|\w+))\s*"
     r"(?P<name>[A-Za-z_]\w*)\s*\((?P<params>[^;{}()]*)\)\s*\{",
 )
 # ASan / 崩溃标志
@@ -145,14 +145,28 @@ _CRASH_MARKS = (
 )
 
 
+#: 启动期 / 环境型错误（并非被测函数的内存错误）：不计入有罪崩溃证据，
+#: 避免把工具链初始化失败、资源耗尽或单纯的内存泄漏误报为漏洞提权。
+_ENV_ERROR_MARKS = (
+    "out of memory: failed to allocate",
+    "InternalMmapVector",
+    "ScopedStackWithGuard",
+    "Failed to mmap",
+    "LeakSanitizer: detected memory leaks",
+)
+
+
 def _is_crash(rc: int, blob: str, sanitizer_on: bool) -> bool:
     """判定一次运行是否构成有罪崩溃证据。
 
+    * 启动期 / 环境型错误（OOM、mmap 失败、泄漏报告等）先排除，不计崩溃；
     * blob 命中 sanitizer / 内存错误标记 → 崩；
     * sanitizer 在位（ASan/UBSan，或 Docker 镜像内齐全工具链）→ 非零退出码亦可采信；
     * 退化普通编译（本地工具链缺 sanitizer 运行库）→ 仅凭退出码不足为据，
       必须有明确崩溃标记，避免把普通异常退出误报为内存漏洞。
     """
+    if any(mk in blob for mk in _ENV_ERROR_MARKS):
+        return False
     if any(mk in blob for mk in _CRASH_MARKS):
         return True
     return sanitizer_on and rc != 0
@@ -174,14 +188,17 @@ def _is_memory_cwe(hypothesis: Dict[str, Any]) -> bool:
 def _toolchain() -> Optional[str]:
     """探测可用 C 工具链；返回编译器路径，都没有则 None。
 
-    优先级：``DYNCHECK_CC`` 显式路径 → PATH 中的 clang → gcc。
-    clang 优先：MinGW 版 gcc 通常不带 sanitizer 运行库，clang/LLVM-MinGW 才
-    能链接 ASan/UBSan。
+    优先级：``DYNCHECK_CC`` 显式路径 → 平台自适应顺序。
+    * Linux/WSL：gcc 优先——其 libasan 在系统默认路径，实测可抓越界；
+      部分发行版 clang 的 ASan 运行库不在默认链接路径，运行时静默不检测。
+    * Windows/MinGW：clang 优先——MinGW 版 gcc 通常不带 sanitizer 运行库，
+      clang/LLVM-MinGW 才能链接 ASan/UBSan。
     """
     cc_env = os.environ.get("DYNCHECK_CC", "").strip()
     if cc_env and os.path.exists(cc_env):
         return cc_env
-    for exe in ("clang", "gcc"):
+    order = ("gcc", "clang") if os.name == "posix" else ("clang", "gcc")
+    for exe in order:
         path = shutil.which(exe)
         if path:
             return path
@@ -202,8 +219,10 @@ def _local_env(compiler: Optional[str]) -> Dict[str, str]:
 #: 显式关闭 object-size——它会把 malloc(0)/小对象解引用判成 UB，即便未真正越界，
 #: 容易把良性输入误报为崩溃；其余高价值类别（越界、空指针、整数溢出、除零等）保留。
 _SANITIZER_FLAGS = [
-    "-fsanitize=address,alignment,array-bounds,bool,builtin,enum,"
-    "float-cast-overflow,function,integer-divide-by-zero,nonnull-attribute,"
+    # 仅保留 GCC/Clang 共支持的 ASan/UBSan 类别；array-bounds、function 为 Clang 专有，
+    # GCC 会报 "unrecognized argument to -fsanitize=" 导致 harness 编译失败。
+    "-fsanitize=address,alignment,bool,builtin,enum,"
+    "float-cast-overflow,integer-divide-by-zero,nonnull-attribute,"
     "null,pointer-overflow,return,returns-nonnull-attribute,shift-base,"
     "shift-exponent,signed-integer-overflow,unreachable,vla-bound",
 ]
@@ -871,10 +890,9 @@ def _harness(
         "static void _apply_limits(void) {",
         "#ifdef __linux__",
         "    struct rlimit rl;",
-        "    rl.rlim_cur = rl.rlim_max = 1024UL * 1024UL * 1024UL;  /* 地址空间 1GB（留余量给 ASan 影子内存/红区） */",
-        "    setrlimit(RLIMIT_AS, &rl);",
-        "    rl.rlim_cur = rl.rlim_max = 64UL * 1024UL * 1024UL;   /* 栈 64MB */",
-        "    setrlimit(RLIMIT_STACK, &rl);",
+        "    /* 不设 RLIMIT_AS / RLIMIT_STACK：64 位 ASan 影子内存与栈 guard 段与严格",
+        "       地址空间/栈限制不兼容，限额会在被测函数执行前导致运行时 mmap 失败。",
+        "       本地模式靠 CPU 时间与运行超时兜底，内存失控由 Docker --memory 限额约束。 */",
         "    rl.rlim_cur = rl.rlim_max = 3UL;                       /* CPU 时间 3s */",
         "    setrlimit(RLIMIT_CPU, &rl);",
         "    rl.rlim_cur = rl.rlim_max = 1024UL * 1024UL;          /* 可写文件 1MB */",
