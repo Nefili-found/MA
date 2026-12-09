@@ -11,3 +11,5 @@ echo "=== pytest test_merge_integration ==="
 python -m pytest tests/test_merge_integration.py -q
 echo "=== test_dynamic_check (module script) ==="
 python tests/test_dynamic_check.py
+echo "=== pytest detection/repair metrics ==="
+python -m pytest tests/test_eval_detection.py tests/test_repair_metrics.py -q

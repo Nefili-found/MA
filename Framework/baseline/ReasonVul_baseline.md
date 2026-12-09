@@ -200,7 +200,7 @@ $$\text{PairAcc} = \frac{|\{(v,f)\in P \mid \hat{y}_v = 1 \wedge \hat{y}_f = 0\}
 | **结果验证** | 无独立工具验证环节 | `verify_taint` **工具验证**（默认 `uncertain`，占位，`tools/verify_taint.py`） |
 | **输入粒度** | 函数级（PrimeVul）/ 仓库级含 caller-callee（JITVUL） | 单个 C 源码文件（仅读该文件，`main.py`） |
 | **输出** | 单一漏洞判定 | 精简 JSON `findings`（含 taint_chain / verification_status / fix_suggestion），供修复 Agent |
-| **评测指标** | **PairAcc** 为主 + Acc/Prec/Recall/F1/FPR，13 个基线 | 骨架**未定义指标**；验收仅要求“能跑通”（`README.md`） |
+| **评测指标** | **PairAcc** 为主 + Acc/Prec/Recall/F1/FPR，13 个基线 | 指标口径已落地：`tools/eval_detection.py`（PairAcc/Acc/Prec/Recall/F1/FPR，除零安全）；检测跑批产物回填 pred 后即可出数，PairAcc 需 vul/fixed 两侧预测 |
 | **实现状态** | 完整实现 + 公开数据（Zenodo） | 可运行骨架，关键逻辑留白（`QUESTION.md`） |
 
 **可借鉴点（把论文当 baseline）：**

@@ -247,6 +247,17 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
     print("\n=== summary ===")
     print(json.dumps(summarize(records), ensure_ascii=False, indent=2))
+
+    from .repair_metrics import evaluate_repair, render_summary
+
+    repair_result = evaluate_repair(records)
+    repair_json = Path(args.out) / "repair_metrics.json"
+    repair_md = Path(args.out) / "repair_metrics.md"
+    repair_json.write_text(json.dumps(repair_result, ensure_ascii=False, indent=2), encoding="utf-8")
+    repair_md.write_text(render_summary(repair_result), encoding="utf-8")
+    print("\n=== repair metrics ===")
+    print(f"Repair Rate: {repair_result['repair_rate']}% "
+          f"({repair_result['repaired']}/{repair_result['denominator']})")
     for name, path in paths.items():
         print(f"{name:9}: {path}")
 
